@@ -382,6 +382,9 @@ Player-bar buttons work the same way (`player.js control` → `cmd({type:'next'}
    `/api/state`. Exactly one playing, and it isn't this device → `useSpeaker` to it (no transfer; toast "Connected
    to B"). This device playing (app window / Android app), several speakers playing their own music, or nothing
    playing → no change. Choosing a speaker, or music starting on the controlled one, ends it.
+   **Disconnect** (devices menu, or "Disconnect and play independently" under Phones & remotes) is the way to get
+   that "several playing" case: `store.disconnectRemote` goes back to this device without a transfer, so the other
+   speaker keeps its music and the next opening doesn't connect to either.
 
 ## Stage 12: Favorites, lyrics, queue
 

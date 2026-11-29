@@ -407,7 +407,8 @@ body.side-collapsed .library .sbar-y { display: none; }
 .queue-h { font-size: 16px; color: var(--muted); margin: 24px 0 8px; }
 .about p { max-width: 760px; color: var(--muted); line-height: 1.6; }
 .lyrics {
-  position: relative; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none;
+  position: relative; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-width: none;
+  touch-action: pan-y; /* vertical only: lyrics never pan sideways */
   font-size: clamp(26px, 2.7vw, 46px); font-weight: 800; letter-spacing: -0.02em; line-height: 1.2;
   padding: 14vh 24px 50vh;
   -webkit-mask-image: linear-gradient(transparent 0, #000 12%, #000 72%, transparent 100%);
@@ -415,7 +416,7 @@ body.side-collapsed .library .sbar-y { display: none; }
 }
 .lyrics::-webkit-scrollbar { display: none; }
 .lyric {
-  max-width: 21em; margin: 0 -14px 4px; padding: 7px 14px; border-radius: 14px; cursor: pointer;
+  max-width: 21em; overflow-wrap: anywhere; margin: 0 -14px 4px; padding: 7px 14px; border-radius: 14px; cursor: pointer;
   color: rgba(255, 255, 255, .34); transform: scale(.96); transform-origin: left center;
   transition: color .7s ease, transform .8s cubic-bezier(.3, .7, .25, 1), filter .7s ease, background-color .2s;
 }
@@ -447,7 +448,9 @@ body.side-collapsed .library .sbar-y { display: none; }
 @keyframes lyr-load { 50% { opacity: .25; transform: translateY(-3px); } }
 .lyrics-note, .lyrics-credits { font-size: 13px; font-weight: 600; letter-spacing: 0; color: rgba(255, 255, 255, .5); margin-top: 36px; }
 .lyrics-credits + .lyrics-note, .lyrics-note + .lyrics-credits { margin-top: 8px; }
-.lyrics.compact { font-size: 26px; padding: 8vh 4px 40vh; }
+/* Lines pull out 10px for their highlight, so the padding must cover that or they overflow sideways; the
+   negative margin keeps the text where it was. */
+.lyrics.compact { font-size: 26px; padding: 8vh 10px 40vh; margin: 0 -6px; }
 .lyr-v-side { font-size: 23px; line-height: 1.25; padding: 4vh 16px 40vh; }
 .lyr-v-side .lyric { margin-left: -10px; margin-right: -10px; padding: 5px 10px; border-radius: 10px; }
 .lyrics.lyr-v-side.following .lyric:not(.active):not(:hover) { filter: blur(1px); }
@@ -631,6 +634,10 @@ button.dev.moving { opacity: 1; background: var(--hover-2); }
 .dev-wait { display: grid; place-items: center; padding: 24px 0; }
 .dev-wait .spinner { width: 28px; height: 28px; border-width: 3px; }
 .dev-pick { margin: 10px 0 0 10px; }
+.dev-disc { margin-left: auto; flex: none; border: 0; cursor: pointer; }
+.dev-solo { padding: 4px 0 12px; margin-bottom: 4px; border-bottom: 1px solid var(--hover-2); }
+.dev-solo .btn { margin: 4px 0 0 10px; }
+.dev-solo .dev-note { padding: 8px 10px 0; }
 
 #overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: rgba(8, 7, 10, .72); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); padding: 16px; }
 /* Apple Music still starting, but the last session was signed in: the app stays usable (from the cache) and a

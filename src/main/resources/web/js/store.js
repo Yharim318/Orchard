@@ -695,6 +695,19 @@ export async function selectSpeaker(sp) {
   }
 }
 
+/**
+ * Stops remote-controlling another speaker and goes back to this device (app window / Android app), without moving
+ * the music: the other speaker keeps playing on its own, and whatever is played here now plays here. With both
+ * playing, "connect on opening" (below) leaves them as separate sessions.
+ */
+export function disconnectRemote() {
+  if (!S.speakerBase || switching || !localSpeaker()) return;
+  const was = S.speaker ? S.speaker.name : 'the other speaker';
+  autoConnect.cancel();
+  useSpeaker('');
+  toast(`Disconnected from ${was}. It keeps playing; music you play now plays here.`);
+}
+
 // ------------------------------------------------------------------ connect to the music on opening
 
 const AUTO_KEY = 'orchard.autoConnect';

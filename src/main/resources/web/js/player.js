@@ -2,7 +2,7 @@
 import { $, esc, art, fmtTime, icon, EQ, throttle, toast, store as persist, BACKDROP, backdrop } from './util.js';
 import {
   S, cmd, post, subscribe, positionNow, displayPosition, patchState, selectSpeaker, isHostApp, HOST_PROXY, pairInvite, warmStart,
-  peekState, localSpeaker, localState, localCmd,
+  peekState, localSpeaker, localState, localCmd, disconnectRemote,
 } from './store.js';
 import { isLoved, toggleLoved, lovedCached, trackMenuItems, openMenu, markPlaying, artistLink, trackMenuHead } from './components.js';
 import { mountLyrics, lyricsViewButtons } from './lyrics.js';
@@ -699,6 +699,8 @@ let devAnim = '';           // 'in' / 'back': slide the page in once, after a pa
 const peeks = new Map();    // speaker id -> its last reported state (the others' "Playing · …" lines)
 let localSt = null;         // this device's own state, while the page controls another speaker
 
+/** The page runs in an app (a speaker itself) and is remote-controlling another speaker. */
+const isRemoteFor = () => localSpeaker() && !!S.speakerBase && !!S.speaker;
 const thisName = () => (S.info && S.info.name) || 'this device';
 const thisIcon = () => (S.info && S.info.platform === 'android' ? 'phone' : 'computer');
 const nowLine = (st) => (st && st.item ? `${st.isPlaying ? 'Playing' : 'Paused'} · ${st.item.title}` : '');
@@ -740,7 +742,8 @@ function mainPageHtml() {
   return `<div class="dev-head"><h3>Devices</h3></div>
     ${cur ? `<div class="dev-now${st.isPlaying ? ' playing' : ''}">
       <span class="dev-now-ic">${st.isPlaying ? EQ : icon(here ? thisIcon() : 'speaker')}</span>
-      <div><small class="dev-label">${here ? 'This device' : 'Controlling'}</small><b>${esc(cur.name)}</b><small>${sub}</small></div></div>` : ''}
+      <div><small class="dev-label">${here ? 'This device' : 'Controlling'}</small><b>${esc(cur.name)}</b><small>${sub}</small></div>
+      ${isRemoteFor() ? `<button class="chip dev-disc" data-a="solo" title="Stop controlling ${esc(cur.name)} and play on ${esc(thisName())} on its own">Disconnect</button>` : ''}</div>` : ''}
     ${others.length ? `<h4>Switch to</h4>${others.map((sp) => {
       const self = localSpeaker() && S.info && sp.id === S.info.id;
       const moving = S.moving === sp.id;
@@ -757,7 +760,7 @@ function mainPageHtml() {
         <div><b>Sound on ${esc(sound.name)}</b><small>${esc(out ? out.name : sound.st ? 'System default' : '…')}</small></div>
         ${icon('forward', 'chev')}</button>` : ''}
       <button class="dev-link" data-page="more">${icon('phone')}
-        <div><b>Phones &amp; remotes</b><small>${remotes ? `${remotes} connected` : 'Use your phone as a remote'}</small></div>
+        <div><b>Phones &amp; remotes</b><small>${isRemoteFor() ? `Remote for ${esc(cur.name)}` : remotes ? `${remotes} connected` : 'Use your phone as a remote'}</small></div>
         ${icon('forward', 'chev')}</button>
     </div>`;
 }
@@ -781,7 +784,12 @@ function soundPageHtml() {
 
 function morePageHtml() {
   const remotes = S.devices;
-  return `${subHead('Phones &amp; remotes')}
+  const solo = isRemoteFor() ? `<div class="dev-solo">
+      <div class="dev">${icon('speaker')}<div><b>Remote for ${esc(S.speaker.name)}</b><small>${esc(thisName())} is controlling it</small></div></div>
+      <button class="btn small primary" data-a="solo">Disconnect and play independently</button>
+      <p class="dev-note">${esc(S.speaker.name)} keeps playing. Music you start next plays on ${esc(thisName())}, as a separate session.</p>
+    </div>` : '';
+  return `${subHead('Phones &amp; remotes')}${solo}
     ${remotes.length ? `<h4>Connected to ${esc(S.speaker ? S.speaker.name : 'this speaker')}</h4>${remotes.map((d) => `
       <div class="dev remote">${icon(kindIcon(d.kind))}<div><b>${esc(d.name)}</b>${d.kind === 'app' ? '<small>App window</small>' : ''}</div></div>`).join('')}` : ''}
     ${pairingHtml()}
@@ -808,7 +816,7 @@ function devicesKey() {
   const snd = soundTarget().st;
   const base = [devPage, S.speaker && S.speaker.id, S.moving];
   if (devPage === 'sound') return JSON.stringify([...base, snd && [snd.outputs, snd.output, snd.outputWanted, snd.route]]);
-  if (devPage === 'more') return JSON.stringify([...base, S.devices, st.ready && st.authorized, pairIdx]);
+  if (devPage === 'more') return JSON.stringify([...base, S.speakerBase, S.devices, st.ready && st.authorized, pairIdx]);
   return JSON.stringify([...base, S.speakers.map((x) => x.id), st.ready, st.isPlaying, st.item && st.item.id,
     soundNow(st), soundNow(snd), [...peeks].map(([id, p]) => [id, nowLine(p)]), S.devices.length]);
 }
@@ -955,6 +963,11 @@ function openDevices(anchor) {
       } catch (err) {
         toast(err.message);
       }
+      return;
+    }
+    if (e.target.closest('[data-a="solo"]')) {
+      disconnectRemote();
+      closeDevices();
       return;
     }
     if (e.target.closest('[data-a="picker"]')) {
