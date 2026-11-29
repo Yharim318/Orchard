@@ -1,7 +1,7 @@
 // Settings dialog: keyboard shortcuts (every action, several keys each), how far rewind / fast-forward move, and
-// automatic updates.
+// connecting to music playing elsewhere on opening, and automatic updates.
 import { esc, icon, toast } from './util.js';
-import { HOST_PROXY, removeAllDevices } from './store.js';
+import { HOST_PROXY, removeAllDevices, autoConnectEnabled, setAutoConnect } from './store.js';
 import { openDialog, confirmDialog } from './playlists.js';
 import { updateSettingsHtml, bindUpdateSettings } from './updates.js';
 import {
@@ -23,6 +23,14 @@ export function openSettings() {
       <h3>Rewind and fast-forward</h3>
       <label class="set-step">Move by <input type="number" min="1" max="600" step="1" inputmode="numeric"> seconds</label>
     </section>
+    <section class="set-sec set-devices">
+      <h3>Devices</h3>
+      <label class="set-switch"><input type="checkbox" data-autoconnect><span class="sw" aria-hidden="true"></span>
+        <span>Connect to music playing on another device when Orchard opens</span></label>
+      <p class="set-hint">If exactly one of your Orchard computers or phones is playing when this opens, it becomes
+        the one you control, and the music keeps playing there. Nothing changes when several devices are playing
+        their own music, or when music is playing here.</p>
+    </section>
     ${updateSettingsHtml()}
     ${HOST_PROXY ? `<section class="set-sec">
       <h3>Paired devices</h3>
@@ -42,6 +50,9 @@ export function openSettings() {
   const el = dlg.el;
   el.classList.add('dlg-wide', 'settings');
   stopUpdates = bindUpdateSettings(el);
+  const auto = el.querySelector('[data-autoconnect]');
+  auto.checked = autoConnectEnabled();
+  auto.addEventListener('change', () => setAutoConnect(auto.checked));
   const stepInput = el.querySelector('.set-step input');
   stepInput.placeholder = String(DEFAULT_STEP);
 

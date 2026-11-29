@@ -595,6 +595,42 @@ button.dev:hover { background: var(--hover-2); }
 .pair code { display: block; font-size: 13px; color: var(--text); word-break: break-all; margin-bottom: 6px; }
 .pair small { color: var(--faint); font-size: 11.5px; }
 .signout { margin-top: 12px; }
+/* Devices menu: main page + pull-out pages (sound output, phones & remotes), one drawn at a time */
+#popover.devices { padding: 14px; overflow-x: hidden; }
+#popover.devices h3 { margin-bottom: 12px; }
+#popover.devices h4 { margin: 14px 0 6px; }
+.dev-page.dev-in { animation: dev-in .22s cubic-bezier(.2, .8, .2, 1); }
+.dev-page.dev-back { animation: dev-back .22s cubic-bezier(.2, .8, .2, 1); }
+@keyframes dev-in { from { transform: translateX(40px); opacity: 0; } }
+@keyframes dev-back { from { transform: translateX(-40px); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .dev-page.dev-in, .dev-page.dev-back { animation: none; } }
+.dev-now { display: flex; align-items: center; gap: 14px; padding: 12px; border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.dev-now-ic { display: grid; place-items: center; width: 26px; flex: none; color: var(--accent); }
+.dev-now-ic .ic { width: 26px; height: 26px; }
+.dev-now .eq { display: inline-flex; width: 26px; height: 18px; }
+.dev-now > div { min-width: 0; }
+.dev-now b { display: block; font-size: 16px; font-weight: 700; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dev-now small { display: block; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dev-now small.dev-label { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--accent); opacity: .8; }
+.dev > div { min-width: 0; }
+.dev small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.dev:disabled { cursor: default; opacity: .55; }
+button.dev.moving { opacity: 1; background: var(--hover-2); }
+.dev .spinner { width: 18px; height: 18px; border-width: 3px; margin: 0 0 0 auto; flex: none; }
+.dev-links { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--hover-2); }
+.dev-link { display: flex; align-items: center; gap: 14px; width: 100%; padding: 10px; border-radius: 6px; text-align: left; }
+.dev-link:hover { background: var(--hover-2); }
+.dev-link > .ic { width: 22px; height: 22px; color: var(--muted); flex: none; }
+.dev-link > div { flex: 1; min-width: 0; }
+.dev-link b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dev-link small { display: block; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dev-link .ic.chev { width: 20px; height: 20px; color: var(--faint, var(--muted)); }
+.dev-subhead { display: flex; align-items: center; gap: 6px; margin: -4px 0 10px -6px; }
+#popover.devices .dev-subhead h3 { margin: 0; font-size: 17px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dev-wait { display: grid; place-items: center; padding: 24px 0; }
+.dev-wait .spinner { width: 28px; height: 28px; border-width: 3px; }
+.dev-pick { margin: 10px 0 0 10px; }
 
 #overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: rgba(8, 7, 10, .72); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); padding: 16px; }
 /* Apple Music still starting, but the last session was signed in: the app stays usable (from the cache) and a
@@ -865,9 +901,10 @@ body.shuffle-on .fp-controls [data-c="shuffle"], body.repeat-on .fp-controls [da
   .mini-progress i { display: block; height: 100%; background: var(--text); transform: scaleX(0); transform-origin: left; }
 
   #tabs { grid-area: tabs; display: flex; justify-content: space-around; background: linear-gradient(transparent, rgba(0, 0, 0, .9) 30%), var(--panel); padding: 8px 0 calc(8px + env(safe-area-inset-bottom)); }
-  #tabs a { display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: 11px; color: var(--muted); padding: 2px 16px; }
+  #tabs a, #tabs .tab { position: relative; display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: 11px; color: var(--muted); padding: 2px 10px; }
   #tabs a.on { color: var(--text); }
   #tabs a:hover { text-decoration: none; }
+  #tabs .tab.update-ready::after { content: ''; position: absolute; top: 0; right: calc(50% - 17px); width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
   #tabs .ic { width: 26px; height: 26px; }
 
   #fullplayer {
@@ -1025,7 +1062,7 @@ body.q-drag-cursor, body.q-drag-cursor * { cursor: grabbing !important; user-sel
 .set-switch input:checked + .sw::after { transform: translateX(16px); }
 .set-switch input:focus-visible + .sw { outline: 2px solid var(--accent); outline-offset: 2px; }
 .set-switch:has(input:disabled) { cursor: default; opacity: .55; }
-.set-updates .set-hint { margin: 4px 0 8px; }
+.set-updates .set-hint, .set-devices .set-hint { margin: 4px 0 8px; }
 .set-status { font-size: 13px; color: var(--text); margin-bottom: 10px; }
 .set-actions { display: flex; gap: 8px; }
 .set-actions .btn.small.primary { background: var(--accent); color: var(--accent-ink); }

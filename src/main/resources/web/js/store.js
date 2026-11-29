@@ -375,12 +375,38 @@ export async function cmd(c, { quiet = false } = {}) {
   }
 }
 
-/** A request to the speaker being controlled (this computer, or another Orchard speaker). */
-function speakerRequest(path, opts = {}) {
-  if (!S.speakerBase) return http(ROOT + path, opts);
+/** A request to the speaker being controlled (this computer, or another Orchard speaker at `base`). */
+function speakerRequest(path, opts = {}, base = S.speakerBase) {
+  if (!base) return http(ROOT + path, opts);
   // The app window can't reach plain-HTTP addresses directly: Orchard forwards to the (known) speaker for it.
-  if (HOST_PROXY) return http(ROOT + path, { ...opts, headers: { ...(opts.headers || {}), 'X-Orchard-Peer': S.speakerBase } });
-  return http(S.speakerBase + path, opts);
+  if (HOST_PROXY) return http(ROOT + path, { ...opts, headers: { ...(opts.headers || {}), 'X-Orchard-Peer': base } });
+  return http(base + path, opts);
+}
+
+/** What a speaker in S.speakers is doing ({ isPlaying, item, … }), or null if it doesn't answer within `ms`. */
+export function peekState(sp, ms = 4000) {
+  if (!sp) return Promise.resolve(null);
+  if (sp.base === S.speakerBase && S.connected && S.state.ready) return Promise.resolve(S.state);
+  return Promise.race([
+    speakerRequest('/api/state', {}, sp.base).catch(() => null),
+    new Promise((resolve) => setTimeout(() => resolve(null), ms)),
+  ]);
+}
+
+// The device this page runs on, when it is an Orchard speaker itself (the Orchard window, the Android app):
+// its own player, even while the page controls another speaker. A phone's browser isn't a speaker.
+export const localSpeaker = () => HOST_PROXY;
+
+/** This device's own player state (its sound outputs…), whichever speaker the page controls. */
+export const localState = () => (S.speakerBase ? http(ROOT + '/api/state') : Promise.resolve(S.state));
+
+/** A command for this device's own player (e.g. which sound output it uses), not the speaker being controlled. */
+export async function localCmd(c) {
+  const s = await http(ROOT + '/api/cmd', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(c),
+  });
+  if (!S.speakerBase && s) setState(s);
+  return s;
 }
 
 /** Songs [start, start+count) of the speaker's queue: { rev, position, total, start, items }. */
@@ -480,7 +506,8 @@ function setState(s) {
   holdExpected(s);
   const prevQueue = S.state.queue;
   S.state = s;
-  if (!s.queue && prevQueue) S.state.queue = prevQueue;
+  if (!s.queue && prevQueue && !S.switched) S.state.queue = prevQueue;
+  S.switched = false;
   S.stateAt = performance.now();
   noteSignIn();
   notify('state');
@@ -606,34 +633,123 @@ export function connect() {
   };
 }
 
-function useSpeaker(base) {
+/**
+ * Points the page at another speaker. What's on screen stays until that speaker's first report replaces it
+ * (the music is usually the same one, just moved), instead of the player emptying and "Starting Apple Music…"
+ * flashing up for the moment the connection takes. Only the queue goes at once: it belongs to the old speaker.
+ */
+function useSpeaker(base, sp = null) {
   S.speakerBase = base;
   persist('orchard.speaker', base);
-  S.state = { ready: false };
   expected.clear(); // holds were for the old speaker
-  S.speaker = null;
+  const known = sp || S.speakers.find((x) => x.base === base);
+  S.speaker = known ? { id: known.id, name: known.name } : null;
+  S.state = { ...S.state, queue: undefined };
+  S.switched = true;
+  notify('speaker');
   notify('state');
   connect();
 }
 
 let switching = false; // selectSpeaker is handing playback over
 
-/** Switches which speaker we control; hands over playback like Spotify Connect when something is playing. */
+/**
+ * Switches which speaker we control; hands over playback like Spotify Connect when something is playing here
+ * and nothing is playing there. A speaker that's already playing is just taken over as it is: its music isn't
+ * replaced. S.moving names the speaker while the handover runs (the device menu shows it).
+ */
 export async function selectSpeaker(sp) {
-  if (!sp || sp.base === S.speakerBase) return;
-  // sp.url is the address the *current* speaker knows the target by, so it can hand over directly.
-  if (S.state.isPlaying && sp.url) {
-    switching = true;
+  if (!sp || sp.base === S.speakerBase || switching) return;
+  autoConnect.cancel(); // the user chose
+  switching = true;
+  S.moving = sp.id;
+  notify('moving');
+  try {
+    // sp.url is the address the *current* speaker knows the target by, so it can hand over directly.
+    if (S.state.isPlaying && sp.url) {
+      const there = await peekState(sp, 2500);
+      if (!(there && there.isPlaying)) {
+        try {
+          await post('/api/transfer', { to: sp.url });
+        } catch (e) {
+          toast(`Couldn't move playback: ${e.message}`);
+        }
+      }
+    }
+    useSpeaker(sp.base, sp);
+  } finally {
+    switching = false;
+    S.moving = null;
+    notify('moving');
+  }
+}
+
+// ------------------------------------------------------------------ connect to the music on opening
+
+const AUTO_KEY = 'orchard.autoConnect';
+export const autoConnectEnabled = () => persist(AUTO_KEY) === true;
+export const setAutoConnect = (on) => { persist(AUTO_KEY, !!on); if (!on) autoConnect.cancel(); }; // takes effect next opening
+
+/**
+ * "Connect to music playing elsewhere when Orchard opens" (Settings). For a while after opening, and whenever the
+ * list of speakers changes in that time (other computers take a moment to be found), asks every speaker whether
+ * it's playing. Exactly one playing, and not this device: the page controls that one, without moving the music.
+ * This device playing, or several speakers playing their own music: nothing changes. Choosing a speaker, or
+ * pressing play here, ends it.
+ */
+const autoConnect = (() => {
+  const WINDOW_MS = 45000;
+  let until = 0;
+  let unsub = null;
+  let timers = [];
+  let running = false;
+  let again = false;
+
+  function cancel() {
+    until = 0;
+    timers.forEach(clearTimeout);
+    timers = [];
+    if (unsub) { unsub(); unsub = null; }
+  }
+
+  async function check() {
+    if (!until || Date.now() > until) { cancel(); return; }
+    if (running) { again = true; return; }
+    running = true;
     try {
-      await post('/api/transfer', { to: sp.url });
-    } catch (e) {
-      toast(`Couldn't move playback: ${e.message}`);
+      const list = S.speakers.slice();
+      if (list.length < 2) return; // nothing else found yet
+      const states = await Promise.all(list.map((sp) => peekState(sp)));
+      if (!until || switching) return;
+      const playing = list.filter((sp, i) => states[i] && states[i].isPlaying);
+      const self = list.find((sp) => S.info && sp.id === S.info.id);
+      if (self && playing.includes(self) && localSpeaker()) { cancel(); return; } // the music is here
+      if (playing.length !== 1) return; // nothing playing yet, or several separate sessions: leave it
+      const [sp] = playing;
+      cancel();
+      if (sp.base === S.speakerBase) return; // already on it
+      useSpeaker(sp.base, sp);
+      toast(`Connected to ${sp.name}`);
     } finally {
-      switching = false;
+      running = false;
+      if (again && until) { again = false; check(); }
     }
   }
-  useSpeaker(sp.base);
-}
+
+  function start() {
+    cancel();
+    until = Date.now() + WINDOW_MS;
+    unsub = subscribe((kind) => {
+      if (kind === 'speakers') check();
+      // Something started playing on the speaker this page controls: that's the session now.
+      if (kind === 'state' && S.state.isPlaying && !S.switched) cancel();
+    });
+    // The speaker list arrives with the first events; look once it has had a moment, then a few more times.
+    timers = [1500, 8000, 20000].map((ms) => setTimeout(check, ms));
+  }
+
+  return { start, cancel };
+})();
 
 /** After a refused event stream: if this device isn't paired any more, show the pairing screen. */
 async function checkAccess(base) {
@@ -676,6 +792,7 @@ export async function init() {
   const saved = persist('orchard.speaker');
   S.speakerBase = typeof saved === 'string' ? saved : '';
   connect();
+  if (autoConnectEnabled()) autoConnect.start();
   return true;
 }
 

@@ -424,12 +424,18 @@
         m.repeatMode = clamp(c.repeat, 0, 2);
         let songs = c.songs.map(String);
         let index = clamp(c.index, 0, songs.length - 1);
-        let position = c.position;
+        let position = Math.max(0, Number(c.position) || 0);
+        // The other speaker keeps playing until this one has started, so the song goes on meanwhile: start where it
+        // will be by then (setQueue's startTime begins there, rather than at 0:00 followed by a jump).
+        const started = Date.now();
+        const lead = c.playing ? 1.5 : 0;
+        const target = () => position + (c.playing ? (Date.now() - started) / 1000 : 0);
         // MusicKit rejects the whole queue if any id can't be resolved here (region, removed track, a video
         // sent by an older Orchard…). Drop the ids it names and try again.
         for (let attempt = 0; ; attempt++) {
           try {
-            await settle(m.setQueue({ songs, startWith: index }), 15000);
+            const startTime = position > 1 ? target() + lead : undefined;
+            await settle(m.setQueue({ songs, startWith: index, startTime }), 15000);
             break;
           } catch (e) {
             const bad = unresolvedIds(e);
@@ -445,7 +451,10 @@
           try { await settle(m.changeToMediaAtIndex(index)); } catch (e) { /* best effort */ }
         }
         await settle(m.play());
-        if (position > 1) { try { await settle(m.seekToTime(position)); } catch (e) { /* ignore */ } }
+        // Only if it started somewhere else (startTime ignored, or loading took much longer than usual).
+        if (position > 1 && Math.abs((m.currentPlaybackTime || 0) - target()) > 2.5) {
+          try { await settle(m.seekToTime(target())); } catch (e) { /* ignore */ }
+        }
         if (!c.playing) await settle(m.pause());
         break;
       }

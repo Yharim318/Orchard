@@ -1,6 +1,9 @@
 // Player bar, mobile mini/full player, device picker ("Connect"), right panel and engine status overlay.
 import { $, esc, art, fmtTime, icon, EQ, throttle, toast, store as persist, BACKDROP, backdrop } from './util.js';
-import { S, cmd, post, subscribe, positionNow, displayPosition, patchState, selectSpeaker, isHostApp, HOST_PROXY, pairInvite, warmStart } from './store.js';
+import {
+  S, cmd, post, subscribe, positionNow, displayPosition, patchState, selectSpeaker, isHostApp, HOST_PROXY, pairInvite, warmStart,
+  peekState, localSpeaker, localState, localCmd,
+} from './store.js';
 import { isLoved, toggleLoved, lovedCached, trackMenuItems, openMenu, markPlaying, artistLink, trackMenuHead } from './components.js';
 import { mountLyrics, lyricsViewButtons } from './lyrics.js';
 import { seekStep } from './keys.js';
@@ -688,37 +691,127 @@ function renderRight() {
 
 const kindIcon = (k) => (k === 'phone' || k === 'tablet' ? 'phone' : 'computer');
 
+// The menu has a main page (the speaker being controlled, the others to switch to) and two pull-out pages: the
+// sound output of the device this page runs on, and phones/remotes. Only the open page is drawn.
+
+let devPage = 'main';
+let devAnim = '';           // 'in' / 'back': slide the page in once, after a page change
+const peeks = new Map();    // speaker id -> its last reported state (the others' "Playing · …" lines)
+let localSt = null;         // this device's own state, while the page controls another speaker
+
+const thisName = () => (S.info && S.info.name) || 'this device';
+const thisIcon = () => (S.info && S.info.platform === 'android' ? 'phone' : 'computer');
+const nowLine = (st) => (st && st.item ? `${st.isPlaying ? 'Playing' : 'Paused'} · ${st.item.title}` : '');
+
+/** Where "Sound output" applies: this device when it plays music itself, otherwise (a phone's browser) the speaker. */
+function soundTarget() {
+  if (localSpeaker()) return { st: S.speakerBase ? localSt : S.state, name: thisName(), local: true };
+  return { st: S.state, name: S.speaker ? S.speaker.name : 'the speaker', local: false };
+}
+
+/** The output a state plays through: {name, headphones}. The Android app reports its audio route natively. */
+function soundNow(st) {
+  if (!st) return null;
+  if (st.route && st.route.name) return { name: st.route.name, headphones: !!st.route.headphones };
+  const outs = st.outputs || [];
+  const o = outs.find((x) => x.id === (st.output || ''));
+  if (!o) return null;
+  if (!o.id) return { name: o.detail || 'System default', headphones: isHeadphones(o.detail) };
+  return currentOutput(st);
+}
+
 function devicesHtml() {
-  const current = S.speaker;
-  const others = S.speakers.filter((sp) => !current || sp.id !== current.id);
+  const page = devPage === 'sound' ? soundPageHtml() : devPage === 'more' ? morePageHtml() : mainPageHtml();
+  return `<div class="dev-page${devAnim ? ` dev-${devAnim}` : ''}">${page}</div>`;
+}
+
+function mainPageHtml() {
+  const cur = S.speaker;
+  const st = S.state;
+  const here = localSpeaker() && cur && S.info && cur.id === S.info.id; // a browser's S.info is the computer
+  const curOut = soundNow(st);
+  const others = S.speakers.filter((sp) => !cur || sp.id !== cur.id);
+  const sound = soundTarget();
+  const out = soundNow(sound.st);
+  const remotes = S.devices.length;
+  // The speaker's own output, when the "Sound on" row below is about another device (this one).
+  const sub = [nowLine(st) || (st.ready ? 'Nothing playing' : 'Connecting…'), !here && sound.local && curOut ? curOut.name : '']
+    .filter(Boolean).map(esc).join(' · ');
+  return `<div class="dev-head"><h3>Devices</h3></div>
+    ${cur ? `<div class="dev-now${st.isPlaying ? ' playing' : ''}">
+      <span class="dev-now-ic">${st.isPlaying ? EQ : icon(here ? thisIcon() : 'speaker')}</span>
+      <div><small class="dev-label">${here ? 'This device' : 'Controlling'}</small><b>${esc(cur.name)}</b><small>${sub}</small></div></div>` : ''}
+    ${others.length ? `<h4>Switch to</h4>${others.map((sp) => {
+      const self = localSpeaker() && S.info && sp.id === S.info.id;
+      const moving = S.moving === sp.id;
+      const line = moving ? (st.isPlaying ? 'Moving the music…' : 'Connecting…')
+        : [self ? 'This device' : '', nowLine(peeks.get(sp.id))].filter(Boolean).join(' · ');
+      return `<button class="dev${moving ? ' moving' : ''}" data-speaker="${esc(sp.id)}"${S.moving ? ' disabled' : ''}>
+        ${icon(self ? thisIcon() : 'speaker')}<div><b>${esc(sp.name)}</b>${line ? `<small>${esc(line)}</small>` : ''}</div>
+        ${moving ? '<span class="spinner"></span>' : ''}</button>`;
+    }).join('')}`
+    : '<p class="dev-note">Other Orchard computers and phones on this Apple Music account show up here: on the same Wi-Fi, or with Tailscale on both. A newly found one takes about a minute to appear.</p>'}
+    <div class="dev-links">
+      ${sound.st || sound.local ? `<button class="dev-link" data-page="sound">
+        ${icon(out && out.headphones ? 'headphones' : 'speaker')}
+        <div><b>Sound on ${esc(sound.name)}</b><small>${esc(out ? out.name : sound.st ? 'System default' : '…')}</small></div>
+        ${icon('forward', 'chev')}</button>` : ''}
+      <button class="dev-link" data-page="more">${icon('phone')}
+        <div><b>Phones &amp; remotes</b><small>${remotes ? `${remotes} connected` : 'Use your phone as a remote'}</small></div>
+        ${icon('forward', 'chev')}</button>
+    </div>`;
+}
+
+const subHead = (title) => `<div class="dev-subhead"><button class="icon-btn" data-page="main" title="Back">${icon('back')}</button><h3>${title}</h3></div>`;
+
+function soundPageHtml() {
+  const { st, name } = soundTarget();
+  if (!st) return `${subHead(`Sound on ${esc(name)}`)}<div class="dev-wait"><span class="spinner"></span></div>`;
+  let body = '';
+  if (st.route) {
+    // Android: the system decides (Bluetooth, wired, the phone's speaker); Orchard shows it and opens its picker.
+    body = `<div class="dev out on">${icon(st.route.headphones ? 'headphones' : 'speaker')}
+        <div><b>${esc(st.route.name)}</b><small>${esc(st.route.detail || 'Playing through')}</small></div>${icon('check', 'tick')}</div>
+      ${st.routePicker ? '<button class="btn small dev-pick" data-a="picker">Choose another output…</button>' : ''}`;
+  } else {
+    body = outputsHtml(st) || '<p class="dev-note">Only the system default output was found.</p>';
+  }
+  return `${subHead(`Sound on ${esc(name)}`)}${body}`;
+}
+
+function morePageHtml() {
   const remotes = S.devices;
-  return `<div class="dev-head"><h3>Connect to a device</h3></div>
-    ${current ? `<div class="dev current">${EQ}<div><b>${esc(current.name)}</b><small>${S.state.isPlaying ? 'Playing' : 'Current device'}</small></div></div>` : ''}
-    ${outputsHtml()}
-    ${others.length ? '<h4>Select a device</h4>' + others.map((sp) => `
-      <button class="dev" data-speaker="${esc(sp.id)}">${icon('speaker')}<div><b>${esc(sp.name)}</b><small>Speaker</small></div></button>`).join('')
-    : '<p class="dev-note">Orchard computers (and the Orchard Android app) signed in to the same Apple Music account show up here: on the same Wi-Fi, or with Tailscale on both (needed on most campus and work networks). A newly found one takes about a minute to appear.</p>'}
-    ${remotes.length ? `<h4>Remotes connected</h4>${remotes.map((d) => `
+  return `${subHead('Phones &amp; remotes')}
+    ${remotes.length ? `<h4>Connected to ${esc(S.speaker ? S.speaker.name : 'this speaker')}</h4>${remotes.map((d) => `
       <div class="dev remote">${icon(kindIcon(d.kind))}<div><b>${esc(d.name)}</b>${d.kind === 'app' ? '<small>App window</small>' : ''}</div></div>`).join('')}` : ''}
     ${pairingHtml()}
     ${S.state.ready && S.state.authorized ? `<button class="text-btn signout" data-a="signout">${icon('logout')} Sign out of Apple Music</button>` : ''}`;
 }
 
-/** The sound outputs of the speaker being controlled (its speakers, headphones…), reported by its engine. */
-function outputsHtml() {
-  const outs = S.state.outputs || [];
+/** The sound outputs a speaker reported (its speakers, headphones…). */
+function outputsHtml(st) {
+  const outs = st.outputs || [];
   if (outs.length < 2) return '';
-  const cur = S.state.output || '';
-  const away = S.state.outputWanted && !cur
-    ? `<p class="dev-note">${esc(S.state.outputWanted)} isn’t connected. Playing on the system default until it is.</p>` : '';
-  return `<h4>Audio output${S.speaker ? ` on ${esc(S.speaker.name)}` : ''}</h4>${away}${outs.map((o) => `
+  const cur = st.output || '';
+  const away = st.outputWanted && !cur
+    ? `<p class="dev-note">${esc(st.outputWanted)} isn’t connected. Playing on the system default until it is.</p>` : '';
+  return `${away}${outs.map((o) => `
     <button class="dev out${o.id === cur ? ' on' : ''}" data-output="${esc(o.id)}">
       ${icon(isHeadphones(o.label + ' ' + (o.detail || '')) ? 'headphones' : 'speaker')}
       <div><b>${esc(o.label)}</b>${o.detail ? `<small>${esc(o.detail)}</small>` : ''}</div>
       ${o.id === cur ? icon('check', 'tick') : ''}</button>`).join('')}`;
 }
 
-const outputsKey = () => JSON.stringify([S.state.outputs, S.state.output, S.state.outputWanted]);
+/** What the open page shows, so it's only drawn again when that changes. */
+function devicesKey() {
+  const st = S.state;
+  const snd = soundTarget().st;
+  const base = [devPage, S.speaker && S.speaker.id, S.moving];
+  if (devPage === 'sound') return JSON.stringify([...base, snd && [snd.outputs, snd.output, snd.outputWanted, snd.route]]);
+  if (devPage === 'more') return JSON.stringify([...base, S.devices, st.ready && st.authorized, pairIdx]);
+  return JSON.stringify([...base, S.speakers.map((x) => x.id), st.ready, st.isPlaying, st.item && st.item.id,
+    soundNow(st), soundNow(snd), [...peeks].map(([id, p]) => [id, nowLine(p)]), S.devices.length]);
+}
 
 let qrLib = null;
 function loadQr() {
@@ -785,40 +878,95 @@ function renderQr(root) {
 }
 
 let devUnsub = null;
-function openDevices(anchor) {
-  const pop = $('#popover');
-  if (!pop.hidden) { closeDevices(); return; }
-  const draw = () => { pop.innerHTML = devicesHtml(); renderQr(pop); };
+let devTimer = null;
+let devAnchor = null;
+
+/** Asks the other speakers what they're playing, and this device about its sound output (menu open: every 5 s). */
+async function refreshDevices(draw) {
+  const others = S.speakers.filter((sp) => !S.speaker || sp.id !== S.speaker.id);
+  const jobs = others.map((sp) => peekState(sp, 3000).then((st) => { if (st) peeks.set(sp.id, st); else peeks.delete(sp.id); }));
+  if (localSpeaker() && S.speakerBase) jobs.push(localState().then((st) => { localSt = st; }, () => {}));
+  await Promise.all(jobs);
   draw();
-  pop.hidden = false;
-  if (!window.matchMedia('(max-width: 760px)').matches && anchor && anchor.getBoundingClientRect) {
+}
+
+function placeDevices() {
+  const pop = $('#popover');
+  const anchor = devAnchor;
+  if (!window.matchMedia('(max-width: 760px)').matches && anchor && anchor.isConnected && anchor.getBoundingClientRect) {
     const r = anchor.getBoundingClientRect();
     pop.style.left = `${Math.max(8, Math.min(r.left + r.width / 2 - pop.offsetWidth / 2, window.innerWidth - pop.offsetWidth - 8))}px`;
     const above = r.top - pop.offsetHeight - 10;
-    pop.style.top = `${above >= 8 ? above : Math.min(r.bottom + 10, window.innerHeight - pop.offsetHeight - 8)}px`;
+    pop.style.top = `${above >= 8 ? above : Math.max(8, Math.min(r.bottom + 10, window.innerHeight - pop.offsetHeight - 8))}px`;
   } else {
     pop.style.left = pop.style.top = '';
   }
-  let outs = outputsKey();
+}
+
+function openDevices(anchor) {
+  const pop = $('#popover');
+  if (!pop.hidden) { closeDevices(); return; }
+  devPage = 'main';
+  devAnim = '';
+  devAnchor = anchor;
+  localSt = null;
+  let shown = '';
+  const draw = (force = false) => {
+    const key = devicesKey();
+    if (!force && key === shown) return;
+    shown = key;
+    pop.innerHTML = devicesHtml();
+    devAnim = '';
+    renderQr(pop);
+    placeDevices();
+  };
+  const go = (page) => {
+    devAnim = page === 'main' ? 'back' : 'in';
+    devPage = page;
+    draw(true);
+    pop.scrollTop = 0;
+  };
+  pop.classList.add('devices');
+  pop.hidden = false;
+  draw(true);
+  refreshDevices(draw);
+  devTimer = setInterval(() => refreshDevices(draw), 5000);
   devUnsub = subscribe((k) => {
-    if (k === 'speakers' || k === 'devices' || k === 'speaker') draw();
-    else if (k === 'state' && outputsKey() !== outs) { outs = outputsKey(); draw(); }
+    if (k === 'speakers') refreshDevices(draw);
+    else if (k === 'devices' || k === 'speaker' || k === 'state' || k === 'moving') draw();
   });
   pop.onclick = async (e) => {
+    const nav = e.target.closest('[data-page]');
+    if (nav) { go(nav.dataset.page); return; }
     const tab = e.target.closest('[data-pair]');
-    if (tab) { pairIdx = +tab.dataset.pair; draw(); return; }
+    if (tab) { pairIdx = +tab.dataset.pair; draw(true); return; }
     const out = e.target.closest('[data-output]');
     if (out) {
-      if (!out.classList.contains('on')) {
-        try { await cmd({ type: 'output', id: out.dataset.output }); } catch (err) { /* cmd shows the error */ }
+      if (out.classList.contains('on')) return;
+      const c = { type: 'output', id: out.dataset.output };
+      try {
+        if (soundTarget().local) {
+          const st = await localCmd(c);
+          if (S.speakerBase) localSt = st;
+        } else {
+          await cmd(c);
+        }
+        draw();
+      } catch (err) {
+        toast(err.message);
       }
+      return;
+    }
+    if (e.target.closest('[data-a="picker"]')) {
+      try { await localCmd({ type: 'output-picker' }); } catch (err) { toast(err.message); }
       return;
     }
     const b = e.target.closest('[data-speaker]');
     if (b) {
       const sp = S.speakers.find((x) => x.id === b.dataset.speaker);
-      closeDevices();
-      if (sp) { toast(`Connecting to ${sp.name}…`); await selectSpeaker(sp); }
+      if (!sp || S.moving) return;
+      await selectSpeaker(sp);
+      if (S.speaker && S.speaker.id === sp.id) closeDevices();
       return;
     }
     if (e.target.closest('[data-a="signout"]')) {
@@ -839,7 +987,10 @@ export function closeDevices() {
   const pop = $('#popover');
   pop.hidden = true;
   pop.innerHTML = '';
+  pop.classList.remove('devices');
   if (devUnsub) { devUnsub(); devUnsub = null; }
+  clearInterval(devTimer);
+  devTimer = null;
   document.removeEventListener('pointerdown', awayDevices, true);
 }
 

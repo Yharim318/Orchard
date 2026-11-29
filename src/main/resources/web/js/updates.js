@@ -64,8 +64,13 @@ export function initUpdates() {
   btn.innerHTML = `${icon('update')}<span>Restart to update</span>`;
   nav.appendChild(btn);
   btn.addEventListener('click', () => restartToUpdate().catch((e) => toast(e.message)));
+  const tab = $('#tab-settings'); // phones: no sidebar, so a dot on the Settings tab says an update is waiting
   onUpdate((s) => {
     btn.hidden = !(s && s.ready);
+    if (tab) {
+      tab.classList.toggle('update-ready', !!(s && s.ready));
+      tab.title = s && s.ready ? `Orchard ${s.ready} is ready to install (Settings > Updates).` : 'Settings';
+    }
     if (s && s.ready) btn.title = `Orchard ${s.ready} is installed. Restart Orchard to start using it.`;
   });
   refresh();

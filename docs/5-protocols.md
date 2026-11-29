@@ -119,8 +119,9 @@ Body of `POST /api/cmd`. Handled by `cmd()` in `engine.js`. All return the full 
 | `jump` | `index` (absolute queue index) | |
 | `playNext`, `playLater` | `queue` (descriptor) | Insert after current / append. Starts playback if the queue is empty. |
 | `remove` | `index` | Only if this MusicKit version supports `queue.remove`. |
-| `load` | `songs[]`, `index`, `position`, `repeat`, `playing` | Used by hand-off between speakers. `exportQueue` leaves out music videos; ids MusicKit can't resolve on the receiving side are dropped and the queue retried. |
+| `load` | `songs[]`, `index`, `position`, `repeat`, `playing` | Used by hand-off between speakers. `exportQueue` leaves out music videos; ids MusicKit can't resolve on the receiving side are dropped and the queue retried. Starts at `position` plus the time the load takes (`setQueue` `startTime`; the sender keeps playing until this returns). |
 | `output` | `id` (from `outputs`; `''` = system default) | Send this speaker's sound to that audio device (headphones, speakers…). Remembered in Apple's page; if the device disconnects, sound goes to the default until it comes back. |
+| `output-picker` | — | **Android app only, from its own page** (403 from the network): opens Android's output switcher (Android 14+; the Bluetooth settings before that). Handled in `WebServer`, never reaches `engine.js`. |
 
 **Queue descriptors** (passed to MusicKit `setQueue`): `{song: id}`, `{songs: [ids]}`, `{album: id}`,
 `{playlist: id}`, `{station: id}`. Ids can be catalog ids or library ids (`i.`, `l.`, `p.`).
@@ -150,6 +151,8 @@ Built by `snapshot()` in `engine.js`, merged by `Engine.mergeState` (which adds 
 | `outputs` | array | This computer's audio outputs `{id, label, detail?}`; the first is `{id:''}`, the system default (`detail` = which device that is). Only the default when the browser can't name devices. |
 | `output` | string | `id` of the output in use. |
 | `outputWanted` | string or null | Name of the picked output, even while it is disconnected (`output` is then `''`). |
+| `route` | object | **Android app only** (added by `Core.withRoute`): where the phone's sound goes, `{name, detail, headphones}`, e.g. `{name:"WH-1000XM6", detail:"Bluetooth"}` or `{name:"Phone speaker"}`. |
+| `routePicker` | bool | Android app: `output-picker` is available. |
 
 ---
 
@@ -264,6 +267,7 @@ phone's is `http://<ip>:8787`). Keys saved as `juice.*` before the rename are co
 | `orchard.key` | This device's key (phones and other browsers; not the Orchard window) | `store.setDeviceKey` |
 | `orchard.deviceName` | Optional custom device name (set manually in DevTools) | (read by `store.deviceName`) |
 | `orchard.speaker` | `''` or the URL of the speaker being controlled | `store.useSpeaker` |
+| `orchard.autoConnect` | `true` = on opening, control the one speaker that's playing (Settings → Devices) | `store.setAutoConnect` |
 | `orchard.recentSearches` | Up to 10 search terms | `views.searchRun` |
 | `orchard.libKind` | Sidebar library tab | `app.js` |
 | `orchard.right` | Right panel mode (`queue`/`lyrics`/null) | `player.toggleRight` |

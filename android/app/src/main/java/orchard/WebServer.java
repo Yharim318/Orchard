@@ -278,7 +278,13 @@ final class WebServer {
                 return Response.json(200, app.speakers());
             case "POST /api/cmd": {
                 Map<String, Object> cmd = object(r.body());
-                Map<String, Object> result = app.engine().command(cmd);
+                if ("output-picker".equals(Json.str(cmd, "type"))) {
+                    // Only the app's own page: a system dialog popping up on the phone from elsewhere would be odd.
+                    if (!r.local()) throw new HttpError(403, "Choose this phone's output on the phone itself");
+                    app.audioRoute().showPicker();
+                    return Response.json(200, app.state());
+                }
+                Map<String, Object> result = app.withRoute(app.engine().command(cmd));
                 // "load" is what another speaker's /api/transfer sends: the app's page follows the music here.
                 if ("load".equals(Json.str(cmd, "type"))) app.hostLink().playbackArrived();
                 return Response.json(200, result);

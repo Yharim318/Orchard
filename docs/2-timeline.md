@@ -349,14 +349,19 @@ Player-bar buttons work the same way (`player.js control` → `cmd({type:'next'}
    `http://<B's address>:<port>`, announces back immediately, and calls the change callback →
    `hub.broadcast("speakers", Orchard.speakers())`. Peers silent for 10 s are dropped (`expire`).
 3. In the UI, `handlers.speakers` → `normalizeSpeakers` gives each speaker a `base` ('' for the computer that
-   served this page, otherwise its URL), and the Devices panel lists B under "Select a device".
-4. Choosing B → **`store.selectSpeaker(sp)`**:
-   - If music is playing, `post('/api/transfer', {to: sp.url})` goes to the **current** speaker (A).
+   served this page, otherwise its URL), and the Devices menu lists B under "Switch to" (with what B is
+   playing: the open menu asks each speaker's `/api/state` every 5 s, `store.peekState`).
+4. Choosing B → **`store.selectSpeaker(sp)`** (`S.moving` = B meanwhile: the menu shows a spinner on B):
+   - If music is playing on A **and B isn't playing anything** (`peekState`), `post('/api/transfer', {to: sp.url})`
+     goes to the **current** speaker (A). A B that's already playing is just taken over: its music isn't replaced.
      **`WebServer.transfer`** checks B is a known peer, calls **`Engine.exportQueue`** (the bridge returns
      up to 500 catalog ids around the current track, the index, position, repeat and playing flag),
-     POSTs `{type:'load', …}` to B's `/api/cmd` (B's `engine.js` rebuilds the queue, seeks and plays),
-     then pauses A.
-   - **`useSpeaker(base)`** saves the choice, clears the state and calls `connect()` again:
+     POSTs `{type:'load', …}` to B's `/api/cmd`, then pauses A. A keeps playing until B has started, so B's
+     `engine.js` starts the song where it will be by then (`setQueue` with `startTime` = position + time spent
+     loading + 1.5 s), not at 0:00 followed by a seek; it only seeks if it ends up more than 2.5 s off.
+   - **`useSpeaker(base, sp)`** saves the choice and calls `connect()` again. The state on screen stays until B's
+     first report replaces it (only the queue is dropped, it was A's), so the player doesn't empty and "Starting
+     Apple Music…" doesn't flash up while connecting:
      - on a **remote**: a new `EventSource` to `http://B/api/events`;
      - in the **app window**: `POST /orchard/__host/connect` with `speaker: B` → **`HostLink.attach`** starts a
        **relay**: Java opens B's SSE stream itself (`startRelay`) and forwards each event into the page.
@@ -368,6 +373,11 @@ Player-bar buttons work the same way (`player.js control` → `cmd({type:'next'}
    playback from A to B, B's `/api/cmd` receives the `load` and calls **`HostLink.playbackArrived`**. That pushes
    `playing-here` to B's page, which switches to B itself (`useSpeaker('')`, toast "Now playing on B"). It's
    skipped while B's page is the one moving the music (`selectSpeaker` switches when the transfer returns).
+7. **Connecting on opening** (Settings → Devices, `localStorage['orchard.autoConnect']`, off by default): for 45 s
+   after `store.init`, and whenever the speaker list changes in that time, `autoConnect.check` asks every speaker's
+   `/api/state`. Exactly one playing, and it isn't this device → `useSpeaker` to it (no transfer; toast "Connected
+   to B"). This device playing (app window / Android app), several speakers playing their own music, or nothing
+   playing → no change. Choosing a speaker, or music starting on the controlled one, ends it.
 
 ## Stage 12: Favorites, lyrics, queue
 

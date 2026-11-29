@@ -51,7 +51,10 @@ function buildShell() {
   $('#tabs').innerHTML = `
     <a href="#/" data-nav="home">${icon('home')}<span>Home</span></a>
     <a href="#/search" data-nav="search">${icon('search')}<span>Search</span></a>
-    <a href="#/library" data-nav="library">${icon('library')}<span>Your Library</span></a>`;
+    <a href="#/library" data-nav="library">${icon('library')}<span>Your Library</span></a>
+    <button class="tab" id="tab-settings">${icon('settings')}<span>Settings</span></button>`;
+  // Phones hide the sidebar, so the tab bar needs its own way into Settings (and to a waiting update).
+  $('#tab-settings').addEventListener('click', () => openSettings());
   $('#back').innerHTML = icon('back');
   $('#back').addEventListener('click', () => history.back());
 }

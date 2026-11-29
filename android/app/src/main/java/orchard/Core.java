@@ -75,6 +75,7 @@ final class Core {
     private final AccountLink link;
     private final HostLink hostLink;
     private final Updater updater;
+    private final AudioRoute audioRoute;
     private volatile Discovery discovery;
     private volatile int port = -1;
     private volatile boolean wasAuthorized;
@@ -111,6 +112,7 @@ final class Core {
         updater = new Updater(context, worker, () -> Boolean.TRUE.equals(state().get("isPlaying")));
         String script = asset("android/engine-bridge.js").replace("/*ENGINE_JS*/", asset("engine/engine.js"));
         engine = new Engine(context, worker, script, this::onEngineState);
+        audioRoute = new AudioRoute(context, () -> hub.broadcast("state", state()));
     }
 
     /**
@@ -237,7 +239,21 @@ final class Core {
     // ------------------------------------------------------------------ what UIs ask for
 
     Map<String, Object> state() {
-        return engine.snapshot();
+        return withRoute(engine.snapshot());
+    }
+
+    /** Adds where this phone's sound goes ({@link AudioRoute}) to an engine state. */
+    Map<String, Object> withRoute(Map<String, Object> s) {
+        AudioRoute r = audioRoute;
+        if (s != null && r != null) {
+            s.put("route", r.get());
+            s.put("routePicker", true);
+        }
+        return s;
+    }
+
+    AudioRoute audioRoute() {
+        return audioRoute;
     }
 
     Map<String, Object> self() {
@@ -298,7 +314,7 @@ final class Core {
     // ------------------------------------------------------------------ changes
 
     private void onEngineState(Map<String, Object> s) {
-        hub.broadcast("state", s);
+        hub.broadcast("state", withRoute(s));
         PlaybackService.onState(context, s);
         observeSignIn(s);
     }

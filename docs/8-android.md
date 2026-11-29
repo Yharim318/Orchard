@@ -87,6 +87,7 @@ The Android classes are in package `orchard` too (so they can use those package-
 | `java/orchard/Hub.java` | Live events: the app's page and event streams from the network. |
 | `java/orchard/Discovery.java`, `Net.java`, `AccountLink.java` | Finding Orchards, the phone's addresses, the same-account proof. |
 | `java/orchard/Updater.java` | Updates from GitHub releases. |
+| `java/orchard/AudioRoute.java` | Where the phone's sound goes (speaker, Bluetooth, wired…), added to every state as `route` for the devices menu's "Sound on <phone>"; `showPicker()` opens Android's output switcher (`MediaRouter2.showSystemOutputSwitcher`, Android 14+). Android 13+ asks `getAudioDevicesForAttributes(media)`; older versions guess from the connected outputs. |
 | `java/orchard/ArtCache.java`, `PlaybackService.java`, `MainActivity.java` | Artwork cache, background playback, the screen. |
 | `assets/android/engine-bridge.js` | Runs before `engine.js` in Apple's page: the message channel, no-HLS, idle rendering, and the sound handling below. |
 | `assets/android/ui-bridge.js` | Runs before the UI: hands `/api` and `/__host` requests to Java, delivers pushed events, `__orchardBack`. |
@@ -180,8 +181,9 @@ again. They're kept out of the repository: anyone with the key could build an "u
 
 ## Updates
 
-Settings > Updates works as on the desktop. Builds from the release workflow check GitHub a few times a day and
-download a new `orchard.apk` by themselves; your own builds only when you press **Check now**. A download is
+Settings > Updates works as on the desktop (on a phone, Settings is the last tab in the bottom bar; it shows a dot
+when an update is waiting). Builds from the release workflow check GitHub as soon as the app starts and then every
+6 hours, and download a new `orchard.apk` by themselves; your own builds only when you press **Check now**. A download is
 checked (size and SHA-256 from GitHub; this app, newer, same signing key) and then waits for you: tap the update
 button and confirm in Android's installer (the first time, Android also asks you to allow Orchard to install
 apps). The sign-in is kept.

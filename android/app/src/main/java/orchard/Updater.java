@@ -47,7 +47,6 @@ final class Updater {
 
     static final String REPO = "Yharim318/Orchard";
     private static final String ASSET = "orchard.apk";
-    private static final long FIRST_CHECK_S = 60;
     private static final long CHECK_EVERY_MS = 6 * 3600_000L;
     private static final String ACTION_STATUS = "orchard.app.UPDATE_STATUS";
 
@@ -81,9 +80,11 @@ final class Updater {
     void start() {
         cleanOldDownloads();
         if (devBuild) Log.info("Local build: it doesn't update itself; Settings > Updates > Check now installs the latest release.");
-        timer.schedule(() -> {
+        // Right away at startup (on the updater thread, so the app isn't held up). If that check fails (say, no
+        // network yet), checkedAt stays 0 and the 10-minute tick below tries again.
+        timer.execute(() -> {
             if (active()) check();
-        }, FIRST_CHECK_S, TimeUnit.SECONDS);
+        });
         timer.scheduleWithFixedDelay(() -> {
             if (active() && System.currentTimeMillis() - checkedAt >= CHECK_EVERY_MS) check();
         }, 10, 10, TimeUnit.MINUTES);
