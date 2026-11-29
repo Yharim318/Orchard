@@ -1,5 +1,8 @@
 // Connection to Orchard speakers, live player state and the Apple Music API proxy.
 import { toast, store as persist } from './util.js';
+import {
+  authorization, target as signedTarget, utf8, b64url, unb64url, hmac, xor, randomBytes, x25519, X25519_BASE, confirmCode,
+} from './sig.js';
 
 export const isHostApp = new URLSearchParams(location.search).has('host');
 
@@ -97,6 +100,8 @@ export function deviceName() {
 // Orchard only answers devices paired by the Apple Music account signed in on that computer (see Access.java).
 // The Orchard window on that computer needs no key. Other devices get one by scanning the QR code in the Orchard
 // window, or by asking and being allowed there; it works with every computer linked to the same account.
+// The key itself is never sent: each request is signed with it (sig.js), so someone else on the network can't
+// learn it or reuse a request.
 const KEY_STORE = 'orchard.key';
 
 export const deviceKey = () => (HOST_PROXY ? null : persist(KEY_STORE));
@@ -105,14 +110,48 @@ export function setDeviceKey(key) {
   persist(KEY_STORE, key || '');
 }
 
-/** Headers that identify this device to an Orchard computer (nothing in the Orchard window itself). */
-export function authHeaders(headers = {}) {
-  const key = deviceKey();
-  return key ? { ...headers, 'X-Orchard-Device': deviceId(), 'X-Orchard-Key': key } : headers;
+// How far each Orchard computer's clock is from ours (ms), learned from a refused request: signatures carry the time.
+const skew = new Map();
+
+function bodyBytes(body) {
+  if (body == null) return new Uint8Array(0);
+  if (typeof body === 'string') return utf8(body);
+  throw new Error('Orchard requests send text bodies only');
 }
 
-/** fetch() to an Orchard computer with this device's key. */
-export const orchardFetch = (url, opts = {}) => fetch(url, { ...opts, headers: authHeaders(opts.headers) });
+/** Headers for one request: this device's id and a signature of exactly this request (none in the Orchard window). */
+function signedHeaders(url, opts) {
+  const key = deviceKey();
+  if (!key) return opts.headers || {};
+  const u = new URL(url, location.href);
+  const auth = authorization(key, opts.method || 'GET', signedTarget(u.pathname, u.search.slice(1)),
+    bodyBytes(opts.body), Date.now() + (skew.get(u.origin) || 0));
+  return { ...(opts.headers || {}), 'X-Orchard-Device': deviceId(), 'X-Orchard-Auth': auth };
+}
+
+/** The same in the address, for requests that can't send headers (EventSource): a URL that works once. */
+function signedUrl(url) {
+  const key = deviceKey();
+  if (!key) return url;
+  const u = new URL(url, location.href);
+  const auth = authorization(key, 'GET', signedTarget(u.pathname, u.search.slice(1)), new Uint8Array(0),
+    Date.now() + (skew.get(u.origin) || 0));
+  return `${url}${url.includes('?') ? '&' : '?'}od=${encodeURIComponent(deviceId())}&oa=${encodeURIComponent(auth)}`;
+}
+
+/** fetch() to an Orchard computer, signed with this device's key. */
+export async function orchardFetch(url, opts = {}) {
+  const res = await fetch(url, { ...opts, headers: signedHeaders(url, opts) });
+  if (res.status !== 401 || !deviceKey()) return res;
+  // Refused: maybe this device's clock is off. The answer carries the computer's time; try once more with it.
+  const data = await res.clone().json().catch(() => null);
+  const origin = new URL(url, location.href).origin;
+  if (!data || typeof data.time !== 'number') return res;
+  const offset = data.time - Date.now();
+  if (Math.abs(offset - (skew.get(origin) || 0)) < 60000) return res;
+  skew.set(origin, offset);
+  return fetch(url, { ...opts, headers: signedHeaders(url, opts) });
+}
 
 // ------------------------------------------------------------------ HTTP
 
@@ -626,14 +665,19 @@ export function connect() {
     }).catch((e) => toast(`Can't connect: ${e.message}`));
     return;
   }
-  // EventSource can't send headers: the key goes in the query string.
-  const key = deviceKey();
-  es = new EventSource(`${base}/api/events?${new URLSearchParams(key ? { ...device, key } : device)}`);
+  // EventSource can't send headers: the signature goes in the query string. It works once, so when the stream
+  // drops, the browser's own retry (same address) is refused and a fresh connection is made here instead.
+  const mine = new EventSource(signedUrl(`${base}/api/events?${new URLSearchParams(device)}`));
+  es = mine;
   for (const [event, h] of Object.entries(handlers)) {
-    if (event !== 'relay-lost') es.addEventListener(event, (e) => h(JSON.parse(e.data)));
+    if (event !== 'relay-lost') mine.addEventListener(event, (e) => h(JSON.parse(e.data)));
   }
-  es.onerror = () => {
-    if (es.readyState === EventSource.CLOSED) checkAccess(base); // refused (401): maybe no longer paired
+  mine.onerror = () => {
+    if (es !== mine) return;
+    if (mine.readyState === EventSource.CLOSED) {
+      checkAccess(base); // refused (401): maybe no longer paired
+      setTimeout(() => { if (es === mine && !S.unpaired && S.speakerBase === base) connect(); }, 2000);
+    }
     S.connected = false;
     notify('connection');
     failures++;
@@ -783,20 +827,33 @@ async function checkAccess(base) {
   } catch (e) { /* unreachable: the usual reconnect handling applies */ }
 }
 
-/** Opened from the QR code in the Orchard window (…/?pair=CODE): trade the code for this device's key. */
+/**
+ * Opened from the QR code in the Orchard window (…/#pair=CODE): trade the code for this device's key. The code is in
+ * the #fragment, which the browser never sends, and only a proof of it goes to the computer; the key comes back
+ * encrypted with it.
+ */
 async function claimInvite() {
+  const m = /^#pair=([A-Za-z0-9_-]{8,64})$/.exec(location.hash || '');
   const params = new URLSearchParams(location.search);
-  const code = params.get('pair');
-  if (!code || HOST_PROXY) return;
-  params.delete('pair');
-  history.replaceState(history.state, '', `${location.pathname}${params.toString() ? `?${params}` : ''}${location.hash}`);
+  if (params.has('pair')) { // an old-style QR code (the code was in the address): don't keep it around
+    params.delete('pair');
+    history.replaceState(history.state, '', `${location.pathname}${params.toString() ? `?${params}` : ''}${location.hash}`);
+  }
+  if (!m || HOST_PROXY) return;
+  const code = m[1];
+  history.replaceState(history.state, '', `${location.pathname}${location.search}#/`);
   try {
+    const id = deviceId();
     const r = await http(ROOT + '/api/pair/claim', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code, deviceId: deviceId(), name: deviceName(), kind: deviceKind() }),
+      body: JSON.stringify({
+        proof: b64url(hmac(utf8(code), utf8(`orchard-claim-v2:${id}`))), deviceId: id, name: deviceName(), kind: deviceKind(),
+      }),
     });
-    if (r && r.key) setDeviceKey(r.key);
+    if (r && r.wrapped && r.deviceId === id) {
+      setDeviceKey(b64url(xor(unb64url(r.wrapped), hmac(utf8(code), utf8(`orchard-wrap-v2:${id}`)))));
+    }
   } catch (e) {
     toast(e.message);
   }
@@ -813,19 +870,38 @@ export async function init() {
       return false;
     }
   }
+  // Commands, and signed requests, go to this address: only ever a speaker address, whatever was stored.
   const saved = persist('orchard.speaker');
-  S.speakerBase = typeof saved === 'string' ? saved : '';
+  S.speakerBase = typeof saved === 'string' && SPEAKER_URL.test(saved) ? saved : '';
   connect();
   if (autoConnectEnabled()) autoConnect.start();
   return true;
 }
 
-/** Ask the Orchard computer for access; resolves to { id, secret } (see pairing.js). */
-export const requestAccess = () => http(ROOT + '/api/pair/request', {
-  method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({ deviceId: deviceId(), name: deviceName(), kind: deviceKind() }),
-});
+/**
+ * Ask the Orchard computer for access (see pairing.js). Resolves to { id, secret, code, keyFrom }: `code` is shown
+ * here and in the Orchard window (so the person there can tell this device from a look-alike), and keyFrom(answer)
+ * opens the key in an "approved" answer. The key comes back encrypted to a one-off X25519 key made here.
+ */
+export async function requestAccess() {
+  const priv = randomBytes(32);
+  const pub = b64url(x25519(priv, X25519_BASE));
+  const id = deviceId();
+  const r = await http(ROOT + '/api/pair/request', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId: id, name: deviceName(), kind: deviceKind(), pub }),
+  });
+  return {
+    ...r,
+    code: confirmCode(r.id, pub),
+    keyFrom: (a) => {
+      if (!a || a.deviceId !== id || typeof a.pub !== 'string' || typeof a.wrapped !== 'string') return null;
+      const shared = x25519(priv, unb64url(a.pub));
+      return b64url(xor(unb64url(a.wrapped), hmac(shared, utf8(`orchard-wrap-v2:${id}|${r.id}`))));
+    },
+  };
+}
 
 export const accessStatus = (id, secret) => http(`${ROOT}/api/pair/status?${new URLSearchParams({ id, secret })}`);
 

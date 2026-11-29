@@ -53,10 +53,15 @@ public final class Main {
         Access access = new Access(dataDir);
         AccountLink link = new AccountLink(id, name, access, AccountLink.appleLibrary(app::engine), app::signedIn,
                 AccountLink.httpTransport());
-        app.setAccess(access, link);
+        PeerTrust trust = new PeerTrust(id, access, peerTransport(), Thread::startVirtualThread);
+        app.setAccess(access, link, trust);
+        discovery.setProven(trust::trusted);
+        trust.onChange(discovery::refresh); // (discovery then tells every device about the speakers)
         access.onChange(() -> {
             hub.broadcast("speakers", app.speakers());
-            hub.broadcastLocal("pair-requests", access.pending());
+            Object pending = access.pending();
+            hub.broadcastLocal("pair-requests", pending);
+            app.pushToWindow("pair-requests", pending); // the window may be remote-controlling another speaker
         });
         Updater updater = new Updater(dataDir, List.of(args), o.noUpdate,
                 () -> Boolean.TRUE.equals(app.state().get("isPlaying")));
@@ -79,7 +84,18 @@ public final class Main {
         if (!o.localOnly) {
             discovery.start();
             link.start(() -> discovery.peers().stream()
-                    .map(p -> new AccountLink.Peer(p.id(), p.name(), p.url())).toList(), p -> stillLinked(app, p));
+                    .map(p -> new AccountLink.Peer(p.id(), p.name(), p.url())).toList());
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "peer-trust");
+                t.setDaemon(true);
+                return t;
+            }).scheduleWithFixedDelay(() -> {
+                try {
+                    trust.tick(discovery.candidates());
+                } catch (RuntimeException e) {
+                    Log.debug("Peer check failed: " + e);
+                }
+            }, 2, 3, java.util.concurrent.TimeUnit.SECONDS);
         }
         updater.start();
 
@@ -132,8 +148,9 @@ public final class Main {
                     o.engineWindow ? localUrl + "?host=1" : Engine.APP_URL, dataDir.resolve("browser.log"), extra);
             CdpClient cdp = CdpClient.connect(browser.browserWsUrl());
             HostLink hostLink = new HostLink(app);
+            app.setWindowPush(hostLink::pushIfRemote);
             Engine engine = new Engine(cdp, java.util.List.of(Engine.ORCHARD_PREFIX, localUrl),
-                    resource("/engine/engine.js"), o.engineWindow, hostLink,
+                    resource("/engine/engine.js"), o.engineWindow, hostLink, app.localToken(),
                     state -> {
                         hub.broadcast("state", state);
                         app.observeSignIn(state);
@@ -164,18 +181,19 @@ public final class Main {
         }
     }
 
-    /** Whether a linked computer still accepts our key (false once it signed out, which resets its keys). */
-    private static boolean stillLinked(Orchard app, AccountLink.Peer p) {
-        try {
-            java.net.http.HttpRequest req = app.authorize(java.net.http.HttpRequest.newBuilder(
-                    java.net.URI.create(p.url() + "/api/access"))).timeout(java.time.Duration.ofSeconds(10)).GET().build();
-            java.net.http.HttpResponse<String> r = java.net.http.HttpClient.newHttpClient()
-                    .send(req, java.net.http.HttpResponse.BodyHandlers.ofString());
-            if (r.statusCode() != 200) return true; // can't tell (old version, busy): keep the link
-            return Json.bool(Json.parseObject(r.body()), "paired");
-        } catch (Exception e) {
-            return true; // unreachable right now; discovery drops it if it's gone
-        }
+    /** Challenges for {@link PeerTrust}: plain HTTP to the other computer, nothing secret in either direction. */
+    private static PeerTrust.Transport peerTransport() {
+        java.net.http.HttpClient http = java.net.http.HttpClient.newBuilder()
+                .connectTimeout(java.time.Duration.ofSeconds(4)).build();
+        return (url, body) -> {
+            java.net.http.HttpRequest req = java.net.http.HttpRequest.newBuilder(java.net.URI.create(url))
+                    .timeout(java.time.Duration.ofSeconds(8))
+                    .header("Content-Type", "application/json")
+                    .POST(java.net.http.HttpRequest.BodyPublishers.ofString(Json.write(body))).build();
+            java.net.http.HttpResponse<String> r = http.send(req, java.net.http.HttpResponse.BodyHandlers.ofString());
+            if (r.statusCode() != 200 || r.body().length() > 100_000) throw new java.io.IOException("HTTP " + r.statusCode());
+            return Json.parseObject(r.body());
+        };
     }
 
     // ------------------------------------------------------------------ setup helpers

@@ -201,12 +201,12 @@ export function trackRows(tracks, key, { album = true, artwork = true, start = 0
     const i = start + j;
     if (multiDisc && t.disc !== lastDisc) {
       lastDisc = t.disc;
-      out += `<div class="disc">Disc ${t.disc}</div>`;
+      out += `<div class="disc">Disc ${esc(t.disc)}</div>`;
     }
     const n = discs && t.num ? t.num : i + 1;
     out += `<div class="row${album ? '' : ' no-album'}${t.playable ? '' : ' disabled'}${queue || sortable ? ' q-row' : ''}" data-list="${key}" data-i="${i}"
         data-tid="${esc(t.catalogId || t.id)}" data-lid="${esc(t.id)}"${t.catalogId ? ` data-cid="${esc(t.catalogId)}"` : ''}>
-      <div class="c-num"><span class="num">${n}</span>${EQ}
+      <div class="c-num"><span class="num">${esc(n)}</span>${EQ}
         <button class="row-play" data-act="row-play" aria-label="Play ${esc(t.title)}">${icon('play')}</button></div>
       <div class="c-main">${artwork ? `<img loading="lazy" src="${art(t.artwork, 96)}" alt="">` : ''}
         <div class="c-text"><div class="t">${esc(t.title)}</div>

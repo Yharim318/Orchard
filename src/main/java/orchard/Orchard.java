@@ -23,6 +23,12 @@ final class Orchard {
     private final String name;
     private final int port;
     private final String hostname = Net.hostname();
+    /**
+     * Marks requests from this computer's own Orchard window (added by {@link HostLink#forward}, or by the engine
+     * in window mode). Only those are trusted without pairing: any program here can connect from 127.0.0.1, so an
+     * address proves nothing. Lives in memory only, new on every start.
+     */
+    private final String localToken = newToken();
     private final boolean lan;
     private volatile Engine engine;
     private volatile String engineProblem = "Starting Apple Music…";
@@ -31,6 +37,7 @@ final class Orchard {
     private Updater updater;
     private Access access;
     private AccountLink link;
+    private PeerTrust trust;
     private volatile boolean wasAuthorized;
     private volatile long signedOutSince;
 
@@ -46,9 +53,10 @@ final class Orchard {
         this.discovery = discovery;
     }
 
-    void setAccess(Access a, AccountLink l) {
+    void setAccess(Access a, AccountLink l, PeerTrust t) {
         access = a;
         link = l;
+        trust = t;
     }
 
     Access access() {
@@ -105,6 +113,18 @@ final class Orchard {
         if (hub != null) hub.dropRemote();
     }
 
+    private volatile java.util.function.BiConsumer<String, Object> windowPush = (e, d) -> {};
+
+    /** How to reach the Orchard window directly while it remote-controls another speaker ({@link HostLink}). */
+    void setWindowPush(java.util.function.BiConsumer<String, Object> push) {
+        windowPush = push;
+    }
+
+    /** Sends an event to the Orchard window here even while it shows another speaker (e.g. "Allow this device?"). */
+    void pushToWindow(String event, Object data) {
+        windowPush.accept(event, data);
+    }
+
     void setUpdater(Updater u) {
         updater = u;
     }
@@ -127,6 +147,16 @@ final class Orchard {
 
     String hostname() {
         return hostname;
+    }
+
+    String localToken() {
+        return localToken;
+    }
+
+    private static String newToken() {
+        byte[] b = new byte[32];
+        new java.security.SecureRandom().nextBytes(b);
+        return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(b);
     }
 
     /** Addresses phones can use to reach us (re-read each time: Wi-Fi/VPN can change while running). */
@@ -179,6 +209,14 @@ final class Orchard {
                 "lanUrls", urls, "remotes", remotes);
     }
 
+    /**
+     * /api/info for anyone who isn't paired: just enough to find this speaker and ask for access. The addresses this
+     * computer can be reached at (Tailscale, public IP…) are only for paired devices and linked computers.
+     */
+    Map<String, Object> publicInfo() {
+        return Json.obj("id", id, "name", name, "version", VERSION, "port", port);
+    }
+
     /** This speaker plus every other Orchard computer on the network that proved it uses the same Apple Music account. */
     List<Map<String, Object>> speakers() {
         List<Map<String, Object>> out = new ArrayList<>();
@@ -189,19 +227,26 @@ final class Orchard {
         return out;
     }
 
-    /** Computers heard on the network that are linked (same Apple Music account). */
+    /**
+     * Computers heard on the network that are linked (same Apple Music account) and whose address proved it is that
+     * computer ({@link PeerTrust}): only these are listed, sent commands or relayed.
+     */
     List<Discovery.Peer> linkedPeers() {
         List<Discovery.Peer> out = new ArrayList<>();
-        if (discovery == null || access == null) return out;
-        for (Discovery.Peer p : discovery.peers()) if (access.isLinked(p.id())) out.add(p);
+        if (discovery == null || access == null || trust == null) return out;
+        for (Discovery.Peer p : discovery.peers()) if (isLinkedPeer(p)) out.add(p);
         return out;
     }
 
-    /** A linked computer by its address, or null (unknown, or not proved to be on this account). */
+    /** A linked computer by its address, or null (unknown, not on this account, or not proven to be at that address). */
     Discovery.Peer linkedPeer(String url) {
-        if (discovery == null || access == null || url == null) return null;
+        if (discovery == null || access == null || trust == null || url == null) return null;
         Discovery.Peer p = discovery.peerByUrl(url);
-        return p != null && access.isLinked(p.id()) ? p : null;
+        return p != null && isLinkedPeer(p) ? p : null;
+    }
+
+    private boolean isLinkedPeer(Discovery.Peer p) {
+        return access.isLinked(p.id()) && trust.trusted(p.id(), p.url());
     }
 
     // ------------------------------------------------------------------ change signals
@@ -231,15 +276,15 @@ final class Orchard {
         }
         if (hub != null) hub.broadcast("change", change);
         if (fromPeer || !"library".equals(Json.str(change, "kind"))) return;
-        String body = Json.write(change);
+        byte[] body = Json.write(change).getBytes(java.nio.charset.StandardCharsets.UTF_8);
         for (Discovery.Peer p : linkedPeers()) {
             Thread.startVirtualThread(() -> {
                 try {
-                    java.net.http.HttpRequest req = authorize(java.net.http.HttpRequest.newBuilder(
-                            java.net.URI.create(p.url().replaceAll("/+$", "") + "/api/peer/change")))
+                    java.net.URI uri = java.net.URI.create(p.url().replaceAll("/+$", "") + "/api/peer/change");
+                    java.net.http.HttpRequest req = authorize(java.net.http.HttpRequest.newBuilder(uri), "POST", uri, body)
                             .timeout(java.time.Duration.ofSeconds(5))
                             .header("Content-Type", "application/json")
-                            .POST(java.net.http.HttpRequest.BodyPublishers.ofString(body)).build();
+                            .POST(java.net.http.HttpRequest.BodyPublishers.ofByteArray(body)).build();
                     peerHttp.send(req, java.net.http.HttpResponse.BodyHandlers.discarding());
                 } catch (Exception e) {
                     Log.debug("Could not tell " + p.name() + " about a change: " + e.getMessage());
@@ -254,9 +299,15 @@ final class Orchard {
                 "path", path, "by", by, "from", id, "at", System.currentTimeMillis()), false);
     }
 
-    /** Adds this computer's key to a request to another Orchard computer. */
-    java.net.http.HttpRequest.Builder authorize(java.net.http.HttpRequest.Builder b) {
+    /**
+     * Signs a request to another Orchard computer as this one ("pc:&lt;id&gt;"): the key itself is never sent (see
+     * {@link Access}). {@code body} must be exactly the bytes sent (empty or null for none).
+     */
+    java.net.http.HttpRequest.Builder authorize(java.net.http.HttpRequest.Builder b, String method, java.net.URI uri,
+            byte[] body) {
         String device = "pc:" + id;
-        return b.header(Access.DEVICE_HEADER, device).header(Access.KEY_HEADER, access.keyFor(device));
+        String target = Access.target(uri.getRawPath(), uri.getRawQuery());
+        return b.header(Access.DEVICE_HEADER, device)
+                .header(Access.AUTH_HEADER, access.authorization(device, method, target, body));
     }
 }

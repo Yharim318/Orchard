@@ -132,7 +132,7 @@ final class HostLink {
                 c = (HttpURLConnection) new URL(base + "/api/events?" + q).openConnection();
                 c.setConnectTimeout(5000);
                 c.setReadTimeout(45_000); // the other side pings every 15 s
-                app.authorize(c);
+                app.authorize(c, "GET", null);
                 synchronized (this) {
                     if (current != client) return;
                     relay = c;
@@ -167,6 +167,8 @@ final class HostLink {
     /** One event from the other speaker: only well-formed JSON, written out again by our own writer. */
     private static void relayEvent(HostClient client, String event, String data) {
         if (!event.matches("[a-z][a-z-]{0,31}") || data.length() > 4_000_000) return;
+        // Who may use *this* phone is only ever answered here: never show another speaker's requests in this page.
+        if (event.equals("pair-requests")) return;
         Object parsed;
         try {
             parsed = Json.parse(data);
@@ -193,15 +195,17 @@ final class HostLink {
         if (base == null) return WebServer.Response.json(400, Json.obj("error", "Unknown speaker"));
         HttpURLConnection c = (HttpURLConnection) new URL(base + pathAndQuery).openConnection();
         try {
+            String m = method == null ? "GET" : method;
+            byte[] bytes = body != null && !"GET".equals(m) ? body.getBytes(StandardCharsets.UTF_8) : null;
             c.setConnectTimeout(5000);
             c.setReadTimeout(60_000);
-            c.setRequestMethod(method == null ? "GET" : method);
-            app.authorize(c);
+            c.setRequestMethod(m);
+            app.authorize(c, m, bytes); // signed as this phone
             if (contentType != null) c.setRequestProperty("Content-Type", contentType);
-            if (body != null && !"GET".equals(method)) {
+            if (bytes != null) {
                 c.setDoOutput(true);
                 try (OutputStream out = c.getOutputStream()) {
-                    out.write(body.getBytes(StandardCharsets.UTF_8));
+                    out.write(bytes);
                 }
             }
             int status = c.getResponseCode();
@@ -212,6 +216,14 @@ final class HostLink {
         } finally {
             c.disconnect();
         }
+    }
+
+    /**
+     * An event for the page from this phone itself (devices asking for access here), delivered even while the page
+     * remote-controls another speaker and so isn't one of this phone's hub clients.
+     */
+    synchronized void pushIfRemote(String event, Object data) {
+        if (current != null && remote) current.send(event, Json.write(data));
     }
 
     private static String enc(String s) {

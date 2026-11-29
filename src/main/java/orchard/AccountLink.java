@@ -76,6 +76,14 @@ final class AccountLink {
     private static final long SESSION_MS = 4 * 60_000;
     private static final long RETRY_MS = 10 * 60_000;
     private static final int MAX_SESSIONS = 4;
+    /**
+     * Starting a link adds a playlist to the user's library, and anything on the network can announce itself as an
+     * Orchard computer, under as many made-up ids as it likes. So link attempts run one at a time, at most one a
+     * minute: a flood of fake computers can't fill the library (on every Apple device) with pairing playlists.
+     */
+    private static final long MIN_GAP_MS = 60_000;
+    /** A pairing playlist only counts if it was added to the library this recently (it was just made). */
+    private static final long PROOF_AGE_MS = 60 * 60_000;
 
     private final String selfId;
     private final String selfName;
@@ -88,7 +96,7 @@ final class AccountLink {
     private final Set<String> linking = ConcurrentHashMap.newKeySet();
     private final Map<String, Long> lastTry = new ConcurrentHashMap<>();
     private final Map<String, Long> firstSeen = new ConcurrentHashMap<>();
-    private final Map<String, Long> lastCheck = new ConcurrentHashMap<>();
+    private volatile long lastStart;
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "account-link");
         t.setDaemon(true);
@@ -123,41 +131,29 @@ final class AccountLink {
     }
 
     /**
-     * Keeps linking: every few seconds, every computer heard on the network that isn't linked yet gets a link
-     * attempt (at most one per 10 minutes each); linked ones are re-checked every few minutes.
-     * {@code checkStillLinked} answers whether that computer still accepts our key.
+     * Keeps linking: every few seconds, a computer heard on the network that isn't linked yet gets a link attempt
+     * (at most one per 10 minutes each, one at a time overall). Whether a linked computer still is one is checked by
+     * {@link PeerTrust}.
      */
-    void start(Supplier<List<Peer>> peers, java.util.function.Predicate<Peer> checkStillLinked) {
+    void start(Supplier<List<Peer>> peers) {
         timer.scheduleWithFixedDelay(() -> {
             try {
-                tick(peers.get(), checkStillLinked);
+                tick(peers.get());
             } catch (RuntimeException e) {
                 Log.debug("Link check failed: " + e);
             }
         }, 3, 5, TimeUnit.SECONDS);
     }
 
-    private void tick(List<Peer> peers, java.util.function.Predicate<Peer> checkStillLinked) {
+    private void tick(List<Peer> peers) {
         long now = System.currentTimeMillis();
         sweep();
         Set<String> present = ConcurrentHashMap.newKeySet();
         for (Peer p : peers) {
             present.add(p.id());
             firstSeen.putIfAbsent(p.id(), now);
-            if (access.isLinked(p.id())) {
-                if (now - lastCheck.getOrDefault(p.id(), 0L) > 2 * 60_000) {
-                    lastCheck.put(p.id(), now);
-                    Thread.startVirtualThread(() -> {
-                        if (!checkStillLinked.test(p)) {
-                            Log.info(p.name() + " no longer accepts this computer (signed out of Apple Music?); "
-                                    + "checking the account again.");
-                            access.unlink(p.id());
-                        }
-                    });
-                }
-                continue;
-            }
-            if (!signedIn.getAsBoolean() || linking.contains(p.id())) continue;
+            if (access.isLinked(p.id())) continue;
+            if (!signedIn.getAsBoolean() || !linking.isEmpty() || now - lastStart < MIN_GAP_MS) continue;
             if (now - lastTry.getOrDefault(p.id(), 0L) < RETRY_MS) continue;
             // One side starts (the lower id), so two computers don't both add playlists at once; the other side
             // starts too if nothing has happened after a while (e.g. the lower one isn't signed in).
@@ -165,6 +161,8 @@ final class AccountLink {
             if (!first && now - firstSeen.get(p.id()) < 45_000) continue;
             if (!first && sessions.values().stream().anyMatch(s -> s.peerId.equals(p.id()))) continue;
             lastTry.put(p.id(), now);
+            lastStart = now;
+            linking.add(p.id()); // (taken here, so the next tick doesn't start a second attempt meanwhile)
             Thread.startVirtualThread(() -> link(p));
         }
         firstSeen.keySet().retainAll(present);
@@ -174,7 +172,7 @@ final class AccountLink {
 
     /** Runs one link attempt with another computer. True if it ended linked. */
     boolean link(Peer peer) {
-        if (!linking.add(peer.id())) return false;
+        linking.add(peer.id());
         String ownPlaylist = null;
         try {
             if (peer.id().equals(selfId) || !Access.validDeviceId(peer.id())) return false;
@@ -205,7 +203,6 @@ final class AccountLink {
             Map<String, Object> theirs = Json.parseObject(open(k, Json.str(done, "box")));
             access.merge(Json.list(theirs.get("keys")));
             access.markLinked(peer.id());
-            lastCheck.put(peer.id(), System.currentTimeMillis());
             Log.info("Linked with " + peer.name() + ": it uses the same Apple Music account.");
             return true;
         } catch (Exception e) {
@@ -277,7 +274,6 @@ final class AccountLink {
             String reply = seal(s.k, Json.obj("keys", access.exportKeys()));
             access.merge(Json.list(theirs.get("keys")));
             access.markLinked(s.peerId);
-            lastCheck.put(s.peerId, System.currentTimeMillis());
             Log.info("Linked with " + s.peerName + ": it uses the same Apple Music account.");
             return Json.obj("box", reply);
         } finally {
@@ -344,7 +340,7 @@ final class AccountLink {
                     if (status != 200) throw new IllegalStateException("Apple Music didn't list the library (" + status + ")");
                     Map<String, Object> body = Json.parseObject(Json.str(r, "body"));
                     for (Object o : Json.list(body.get("data"))) {
-                        if (name.equals(Json.str(Json.map(Json.map(o).get("attributes")), "name"))) return true;
+                        if (isProof(Json.map(Json.map(o).get("attributes")), name)) return true;
                     }
                     next = Json.str(body, "next");
                     if (next != null && !next.startsWith("/v1/")) next = null;
@@ -360,6 +356,32 @@ final class AccountLink {
                 if (status >= 300 && status != 404) throw new IllegalStateException("HTTP " + status);
             }
         };
+    }
+
+    /**
+     * A playlist that counts as the proof: the right name, and one this account made just now. Not someone else's
+     * playlist that was once added to this library (a public or collaborative one, whose owner could rename it to
+     * the proof's name), and not an old playlist renamed.
+     */
+    static boolean isProof(Map<String, Object> attributes, String name) {
+        if (attributes == null || !name.equals(Json.str(attributes, "name"))) return false;
+        if (Boolean.TRUE.equals(attributes.get("hasCatalog")) || Boolean.FALSE.equals(attributes.get("canEdit"))) return false;
+        String added = Json.str(attributes, "dateAdded");
+        if (added != null) {
+            try {
+                long at = java.time.Instant.parse(added).toEpochMilli();
+                if (Math.abs(System.currentTimeMillis() - at) > PROOF_AGE_MS) return false;
+            } catch (RuntimeException e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** True if an Apple Music write (from {@code /api/am}) would create or rename a playlist to a pairing proof's name. */
+    static boolean touchesProofName(String path, Object body) {
+        String text = (String.valueOf(path) + " " + Json.write(body)).toLowerCase(java.util.Locale.ROOT);
+        return text.contains("orchard pairing") || text.contains("orchard%20pairing") || text.contains("orchard+pairing");
     }
 
     /** The production transport: plain HTTP to the other computer's Orchard. */

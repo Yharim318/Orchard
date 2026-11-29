@@ -1,6 +1,22 @@
 // Injected by Orchard into music.apple.com. Bridges Apple's MusicKit player to the Orchard server.
 // Commands arrive through window.__orchard.* (called via DevTools); state goes back through window.__orchardEmit.
 (() => {
+  // Orchard grants music.apple.com the microphone permission in its own browser profile, only so that sound outputs
+  // have names (Chromium hides them otherwise). Nothing here ever records: refuse every capture, so no script on
+  // Apple's site (or anything injected into it) can quietly listen through that permission.
+  try {
+    if (window.MediaDevices && /(^|\.)apple\.com$/.test(location.hostname)) {
+      const refuse = () => Promise.reject(new DOMException('Orchard does not record', 'NotAllowedError'));
+      const lock = (obj, name, value) => {
+        if (obj && name in obj) Object.defineProperty(obj, name, { value, configurable: false, writable: false });
+      };
+      lock(MediaDevices.prototype, 'getUserMedia', refuse);
+      lock(MediaDevices.prototype, 'getDisplayMedia', refuse);
+      lock(Navigator.prototype, 'getUserMedia', undefined);
+      lock(Navigator.prototype, 'webkitGetUserMedia', undefined);
+    }
+  } catch (e) { /* not available here */ }
+
   // Where Apple's player runs:
   //  - window mode: the top-level music.apple.com page (but not Orchard's own /orchard page on the same site);
   //  - embedded: the #am-engine iframe inside the Orchard page at https://music.apple.com/orchard/.
@@ -8,8 +24,9 @@
   if (window === window.top) {
     isEngineFrame = !/^\/(orchard|juice)(\/|$)/.test(location.pathname); // /juice: the app page before the rename
   } else if (window.parent === window.top) {
+    // Only Orchard's own frame: a page elsewhere that frames music.apple.com doesn't get the bridge.
     try { isEngineFrame = !!window.frameElement && window.frameElement.id === 'am-engine'; }
-    catch (e) { isEngineFrame = true; } // embedded under a non-Apple page
+    catch (e) { isEngineFrame = false; }
   }
   if (!isEngineFrame || !/(^|\.)music\.apple\.com$/.test(location.hostname) || window.__orchard) return;
 

@@ -102,4 +102,14 @@ final class Net {
     static boolean isIpLiteral(String host) {
         return host.matches("\\d{1,3}(\\.\\d{1,3}){3}") || host.startsWith("[") || host.contains(":");
     }
+
+    /** Who a request comes from, for rate limits: an IPv4 address, or an IPv6 /64 (one device can use any of those). */
+    static String throttleKey(java.net.InetAddress a) {
+        if (a == null) return "?";
+        byte[] b = a.getAddress();
+        if (b.length != 16) return a.getHostAddress();
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 8; i += 2) sb.append(Integer.toHexString(((b[i] & 0xff) << 8) | (b[i + 1] & 0xff))).append(':');
+        return sb.append(":/64").toString();
+    }
 }

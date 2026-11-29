@@ -240,9 +240,14 @@ be recorded itself. Hovering a key shows its ✕. A key already used by another 
 <computer>": asks with `requestAccess`, polls `accessStatus` every 2 s, saves the key and reloads once allowed).
 `initPairing()` shows it whenever `store` reports `unpaired` (a 401, or `init()` finding `paired: false`), and in
 the Orchard window turns `pair-requests` events into an "Allow “<device>”?" dialog. Closing that dialog counts as
-Deny. `store.js` adds the key to every request (`authHeaders`, `orchardFetch`, the event stream's `?key=`), and
-trades a `?pair=` QR invite for a key at startup (`claimInvite`). `player.js` puts the invite into the QR code
-(`qrUrl`). `displayPosition()` (store.js) is the position for the screen: it never steps back by a fraction of a
+Deny. That dialog shows the asking device's address and its confirmation code (the device shows the same code), and
+Allow only becomes clickable after a moment. `store.js` signs every request with the key (`orchardFetch`; the event
+stream's `od=`/`oa=`, which work once, so a dropped stream is reopened with a fresh signature) using `sig.js`, and
+trades a `#pair=` QR invite for the key at startup (`claimInvite`: only a proof of the code is sent, and the key
+comes back encrypted with it). `requestAccess()` makes the one-off X25519 key the "ask" answer is encrypted to.
+`player.js` puts the invite into the QR code's `#fragment` (`qrUrl`), which browsers never send over the network.
+`sig.js`: SHA-256, HMAC, base64url and X25519 in plain JS (phones load Orchard over `http://`, where browsers don't
+offer `crypto.subtle`), plus Orchard's request signature and confirmation code. Same algorithms as `Access.java`. `displayPosition()` (store.js) is the position for the screen: it never steps back by a fraction of a
 second while playing, so lyrics don't flick back to the previous line when a speaker report lands late.
 
 `updates.js`: automatic updates (`Updater.java`, `/api/update`), always on the Orchard that served the page, never

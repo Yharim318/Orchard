@@ -330,15 +330,19 @@ running PowerShell `Get-Content -Wait`.
 
 ## `Access.java`: who may use this Orchard
 
-**Responsibility:** keys for paired devices and linked computers. Requests from this computer (127.0.0.1, including
-the Orchard window) are always trusted. Every other `/api` caller needs a key (see "Keys" in
-[5-protocols.md](5-protocols.md)).
+**Responsibility:** keys for paired devices and linked computers. The Orchard window is trusted through its
+in-memory token (`X-Orchard-Local`), never for coming from 127.0.0.1. Every other `/api` caller must sign its
+requests with its key; the key itself never crosses the network (see "Keys" in [5-protocols.md](5-protocols.md)).
+Shared with the Android app, so it only uses APIs Android 8 has.
 
 | Member | What it does |
 |--------|--------------|
-| `keyFor(deviceId)`, `valid(deviceId, key)` | Make a key with the primary secret / check one against every secret in the keyring (constant-time). |
-| `invite()`, `claim(code, deviceId)` | QR invites (10 min, reused while fresh) and trading one for a key. |
-| `request(...)`, `requestStatus(id, secret)`, `pending()`, `decide(id, allow)` | "Ask for access": max 8 waiting, 5 min each; only the asking device (holding `secret`) can collect the key. |
+| `keyFor(deviceId)` | The device's key under the primary secret (what pairing hands over, encrypted). |
+| `authorization(deviceId, method, target, body)`, `verify(...)`, `target(path, query)` | Sign a request as this computer / check a signature against every secret in the keyring (constant-time, fresh time, nonce used once). |
+| `peerProofs(...)`, `checkPeerProofs(...)` | `POST /api/peer/verify`: prove we hold the linked keyring / check another computer's proof (`PeerTrust`). |
+| `invite()`, `claim(proof, deviceId)` | QR invites (10 min, reused while fresh, each works once) and trading one for the key, encrypted with the invite. |
+| `request(...)`, `requestStatus(id, secret)`, `pending()`, `decide(id, allow)` | "Ask for access": max 8 waiting (2 per address), 5 min each; only the asking device (holding `secret`) can collect the key, encrypted to its X25519 key. `pending()` gives the window each request's address and confirmation code. |
+| `x25519(scalar, u)` | RFC 7748 in BigInteger arithmetic (the same on every Java and Android version, and as `sig.js`). |
 | `exportKeys()`, `merge(keys)`, `markLinked`/`isLinked`/`unlink` | Used by `AccountLink` when another computer proves it's on the same account. |
 | `reset(why)` | New secret, nothing linked. Called on Apple Music sign-out (`Orchard.signedOut`, also after 30 s signed out in Apple's page) and by Settings > Paired devices. |
 
@@ -351,9 +355,24 @@ Apple's library as the witness. An X25519 key exchange gives both sides K. Each 
 `Orchard pairing <HMAC(K, its id)>`, and the other side must find that name in *its own* library. Only then are the
 keyrings swapped, AES-GCM-encrypted with K, and the playlists deleted. Someone relaying the messages ends up with a
 different K on each side, so the playlist names don't match. The class doc comment has the step-by-step.
-`start()` tries every unlinked computer heard on the network (the lower id first, at most once per 10 minutes) and
-re-checks linked ones every 2 minutes (`GET /api/access` with our key). Production `Library` = Apple's API through
-the engine; `Transport` = HTTP. Both are interfaces so the handshake can be tested without Apple.
+`start()` tries unlinked computers heard on the network (the lower id first, at most once per 10 minutes each, and
+one attempt at a time, at most one a minute: each attempt adds a playlist to the library, and anything on the
+network can announce made-up computers). Only a fresh playlist this account owns counts as the proof (`isProof`:
+not one with a catalog version or that can't be edited, not one added long ago), and `/api/am` refuses writes that
+would make one (`touchesProofName`): otherwise a paired phone could pose as a computer and get the keyring.
+Whether a linked computer still is one is `PeerTrust`'s job. Production `Library` = Apple's API through the engine;
+`Transport` = HTTP. Both are interfaces so the handshake can be tested without Apple.
+
+---
+
+## `PeerTrust.java`: which address really is a linked computer
+
+**Responsibility:** a discovery packet only says "something at this address claims to be computer X", and a
+linked computer's id is in every heartbeat it sends. So every address heard for a linked computer is challenged
+(`POST /api/peer/verify`, every 20 s until it answers, then every 2 minutes) to prove it holds the keyring the two
+swapped. Only proven addresses are used (`Orchard.linkedPeers`, `linkedPeer`, and `Discovery` prefers them). A
+computer that answers at a proven address but can't prove it any more (it signed out of Apple Music, which resets
+its keys) is unlinked, and linking starts again. Shared with the Android app.
 
 ---
 

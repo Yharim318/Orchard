@@ -335,7 +335,7 @@ async function playlist(el, m, opts = {}) {
   const editable = lib && !!a.canEdit;
   const key = registerList(tracks, { collection: play, playlist: lib ? { id, name: a.name, canEdit: editable } : null });
   const desc = (a.description && (a.description.standard || a.description.short)) || '';
-  let count = a.trackCount || tracks.length;
+  let count = Number(a.trackCount) || tracks.length;
   const durHtml = () => (next ? '' : `, <span class="muted">${fmtTotal(getList(key).tracks.reduce((s, t) => s + (t.duration || 0), 0))}</span>`);
   el.innerHTML = `<div class="page">${heroHtml({
     artwork: playlistArtwork(d), mosaic: mosaicFor(d), editable,
@@ -498,7 +498,7 @@ async function artist(el, m) {
   setHero(a.artwork && a.artwork.bgColor);
   const latest = viewData('latest-release')[0];
   el.innerHTML = `<div class="page">
-    <header class="artist-hero${banner ? ' has-banner' : ''}" ${banner ? `style="background-image:url('${artWide(banner, 2000).replace(/'/g, '%27')}')"` : ''}>
+    <header class="artist-hero${banner ? ' has-banner' : ''}" ${banner ? `style="${esc(`background-image:url('${artWide(banner, 2000).replace(/'/g, '%27')}')`)}"` : ''}>
       ${banner ? '' : `<img class="hero-art round" src="${art(a.artwork, 480)}" alt="">`}
       <div class="hero-text"><div class="kind">Artist</div><h1 class="${a.name.length > 20 ? 'long' : ''}">${esc(a.name)}</h1>
       ${a.genreNames && a.genreNames.length ? `<div class="meta">${esc(a.genreNames.join(', '))}</div>` : ''}</div>

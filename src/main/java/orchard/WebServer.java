@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 
 /** HTTP front door: the web UI, the Apple Music API proxy, player commands and the live event stream. */
 final class WebServer {
@@ -49,6 +50,25 @@ final class WebServer {
     private static final Set<String> WRITE_METHODS = Set.of("POST", "PUT", "PATCH", "DELETE");
     private static final long CATALOG_TTL_MS = 10 * 60_000;
     private static final int MAX_BODY = 1 << 20;
+    /** Bodies being read at once may take this much memory in total (before anything about them is checked). */
+    private static final int BODY_BUDGET = 64 << 20;
+    /** Header that marks this computer's own Orchard window (see {@link Orchard#localToken}). */
+    static final String LOCAL_HEADER = "X-Orchard-Local";
+    /** Pages can only run Orchard's own scripts (an injected script tag or event handler does nothing). */
+    static final String CSP = "script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+    /**
+     * What one request has been found to be: its body (read up front: signatures cover it), and whether it is signed,
+     * by whom. Kept per thread, never as HttpExchange attributes: those are one map shared by every request on the
+     * server (HttpExchange.setAttribute writes to the HttpContext), so one request's verdict would leak into the next.
+     * A request is handled start to finish on one (virtual) thread, in {@link #handle}, which clears this after.
+     */
+    private static final class Call {
+        byte[] body = new byte[0];
+        Boolean authed;   // null: not checked yet
+        String device;    // the id that signed it
+    }
+
+    private static final ThreadLocal<Call> CALL = ThreadLocal.withInitial(Call::new);
 
     private final Orchard app;
     private final ArtworkStore artwork;
@@ -56,11 +76,17 @@ final class WebServer {
     private final HttpServer server;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private final Map<String, Cached> cache = new ConcurrentHashMap<>();
+    private final Semaphore bodyBudget = new Semaphore(BODY_BUDGET);
 
     WebServer(Orchard app, String bindAddress, int port, Path dataDir) throws IOException {
         this.app = app;
         this.artwork = new ArtworkStore(dataDir);
         this.artCache = new ArtCache(dataDir);
+        // A client must send its request (headers and body) within 30 s, and connections are capped: a client
+        // trickling bytes can't hold connections open for ever. (Event streams aren't affected: their request is
+        // complete once the headers are in.) Read when the server first starts, so set before creating it.
+        if (System.getProperty("sun.net.httpserver.maxReqTime") == null) System.setProperty("sun.net.httpserver.maxReqTime", "30");
+        if (System.getProperty("jdk.httpserver.maxConnections") == null) System.setProperty("jdk.httpserver.maxConnections", "512");
         server = HttpServer.create(new InetSocketAddress(bindAddress, port), 64);
         server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         server.createContext("/", this::handle);
@@ -73,6 +99,7 @@ final class WebServer {
     // ------------------------------------------------------------------ dispatch
 
     private void handle(HttpExchange ex) {
+        CALL.set(new Call());
         try {
             String method = ex.getRequestMethod().toUpperCase(Locale.ROOT);
             String path = ex.getRequestURI().getPath();
@@ -88,22 +115,59 @@ final class WebServer {
             if (method.equals("OPTIONS")) {
                 Headers h = ex.getResponseHeaders();
                 h.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-                h.set("Access-Control-Allow-Headers", "Content-Type, " + Access.DEVICE_HEADER + ", " + Access.KEY_HEADER);
+                h.set("Access-Control-Allow-Headers", "Content-Type, " + Access.DEVICE_HEADER + ", " + Access.AUTH_HEADER);
                 h.set("Access-Control-Max-Age", "600");
                 ex.sendResponseHeaders(204, -1);
                 return;
             }
-            if (path.startsWith("/api/")) api(ex, method, path);
-            else staticFile(ex, path);
+            if (path.startsWith("/api/")) {
+                int permits = readBody(ex);
+                try {
+                    api(ex, method, path);
+                } finally {
+                    bodyBudget.release(permits);
+                }
+            } else {
+                staticFile(ex, path);
+            }
         } catch (HttpError e) {
             sendJson(ex, e.status, Json.obj("error", e.getMessage()));
         } catch (Engine.EngineException e) {
             sendJson(ex, e.status, Json.obj("error", e.getMessage()));
-        } catch (Exception e) {
-            Log.warn("Request failed " + ex.getRequestURI() + ": " + e);
-            sendJson(ex, 500, Json.obj("error", String.valueOf(e.getMessage())));
+        } catch (Exception | StackOverflowError e) {
+            Log.warn("Request failed " + ex.getRequestURI().getRawPath() + ": " + e);
+            sendJson(ex, 500, Json.obj("error", "Request failed"));
         } finally {
+            CALL.remove();
             ex.close();
+        }
+    }
+
+    /**
+     * Reads the request body up front (it is part of what a signed request covers), within {@link #MAX_BODY} and the
+     * shared memory budget. Returns the budget taken, to give back once the request is done.
+     */
+    private int readBody(HttpExchange ex) throws IOException {
+        Headers h = ex.getRequestHeaders();
+        String length = h.getFirst("Content-Length");
+        boolean chunked = "chunked".equalsIgnoreCase(String.valueOf(h.getFirst("Transfer-Encoding")).trim());
+        long declared;
+        try {
+            declared = length != null ? Long.parseLong(length.trim()) : chunked ? MAX_BODY : 0;
+        } catch (NumberFormatException e) {
+            throw new HttpError(400, "Bad Content-Length");
+        }
+        if (declared < 0 || declared > MAX_BODY) throw new HttpError(413, "Request too large");
+        int permits = (int) declared;
+        if (!bodyBudget.tryAcquire(permits)) throw new HttpError(503, "Busy; try again in a moment.");
+        try {
+            byte[] bytes = permits == 0 ? new byte[0] : ex.getRequestBody().readNBytes(MAX_BODY + 1);
+            if (bytes.length > MAX_BODY) throw new HttpError(413, "Request too large");
+            CALL.get().body = bytes;
+            return permits;
+        } catch (IOException | RuntimeException e) {
+            bodyBudget.release(permits);
+            throw e;
         }
     }
 
@@ -134,31 +198,39 @@ final class WebServer {
             return;
         }
         String route = method + " " + path;
-        if (!local && !PUBLIC.contains(route) && !authorized(ex, q)) {
+        if (!local && !PUBLIC.contains(route) && !authorized(ex)) {
             sendJson(ex, 401, Json.obj("error", "This device isn't paired with Orchard on " + app.name() + " yet.",
-                    "pair", true));
+                    "pair", true, "time", System.currentTimeMillis()));
             return;
         }
         if (LOCAL_ONLY.contains(route) && !local) throw new HttpError(403, "Only the Orchard window on " + app.name() + " can do that.");
         switch (route) {
-            case "GET /api/access" -> sendJson(ex, 200, Json.obj("paired", local || authorized(ex, q), "local", local,
-                    "signedIn", app.signedIn(), "name", app.name()));
+            case "GET /api/access" -> sendJson(ex, 200, Json.obj("paired", local || authorized(ex), "local", local,
+                    "signedIn", app.signedIn(), "name", app.name(), "time", System.currentTimeMillis()));
+            case "GET /api/info" -> sendJson(ex, 200, local || authorized(ex) ? app.info() : app.publicInfo());
             case "POST /api/pair/request" -> {
                 requireSignedIn();
                 throttle(ex, "pair", 5_000);
                 Map<String, Object> b = body(ex);
-                sendJson(ex, 200, app.access().request(Json.str(b, "deviceId"), Json.str(b, "name"), Json.str(b, "kind")));
+                sendJson(ex, 200, app.access().request(Json.str(b, "deviceId"), Json.str(b, "name"), Json.str(b, "kind"),
+                        Json.str(b, "pub"), ex.getRemoteAddress().getAddress().getHostAddress()));
             }
             case "GET /api/pair/status" -> sendJson(ex, 200, app.access().requestStatus(q.get("id"), q.get("secret")));
             case "POST /api/pair/claim" -> {
                 requireSignedIn();
                 throttle(ex, "claim", 1_000);
                 Map<String, Object> b = body(ex);
-                String deviceId = Json.str(b, "deviceId");
-                String key = app.access().claim(Json.str(b, "code"), deviceId);
-                if (key == null) throw new HttpError(403, "That QR code has expired. Scan the one in the Orchard window again, or ask for access.");
+                Map<String, Object> paired = app.access().claim(Json.str(b, "proof"), Json.str(b, "deviceId"));
+                if (paired == null) throw new HttpError(403, "That QR code has expired or was used already. Scan the one in the Orchard window again, or ask for access.");
                 Log.info("Paired " + Json.str(b, "name") + " (QR code).");
-                sendJson(ex, 200, Json.obj("deviceId", deviceId, "key", key));
+                sendJson(ex, 200, paired);
+            }
+            case "POST /api/peer/verify" -> {
+                Map<String, Object> b = body(ex);
+                String from = Json.str(b, "from");
+                String nonce = Json.str(b, "nonce");
+                if (!Access.validDeviceId(from) || !Access.validNonce(nonce)) throw new HttpError(400, "Bad challenge");
+                sendJson(ex, 200, Json.obj("id", app.id(), "proofs", app.access().peerProofs(from, app.id(), nonce)));
             }
             case "POST /api/pair/invite" -> {
                 requireSignedIn();
@@ -183,27 +255,45 @@ final class WebServer {
         }
     }
 
-    /** Asked without a key: what a device needs to get one (and the computers' account check). */
+    /** Asked without a key: what a device needs to get one (and the computers' account and identity checks). */
     private static final Set<String> PUBLIC = Set.of("GET /api/info", "GET /api/access", "POST /api/pair/request",
             "GET /api/pair/status", "POST /api/pair/claim", "POST /api/link/start", "POST /api/link/proved",
-            "POST /api/link/finish");
+            "POST /api/link/finish", "POST /api/peer/verify");
     /** Only the signed-in computer itself (the Orchard window) decides who gets in. */
     private static final Set<String> LOCAL_ONLY = Set.of("POST /api/pair/invite", "GET /api/pair/pending",
             "POST /api/pair/decide", "POST /api/pair/reset");
 
-    private static boolean isLocal(HttpExchange ex) {
+    /**
+     * This computer's own Orchard window: from this computer, carrying the secret only Orchard's window requests
+     * carry. Not just "from 127.0.0.1": every program on this computer can connect from there.
+     */
+    private boolean isLocal(HttpExchange ex) {
         InetSocketAddress remote = ex.getRemoteAddress();
-        return remote != null && remote.getAddress() != null && remote.getAddress().isLoopbackAddress();
+        if (remote == null || remote.getAddress() == null || !remote.getAddress().isLoopbackAddress()) return false;
+        String token = ex.getRequestHeaders().getFirst(LOCAL_HEADER);
+        return token != null && java.security.MessageDigest.isEqual(token.getBytes(StandardCharsets.UTF_8),
+                app.localToken().getBytes(StandardCharsets.UTF_8));
     }
 
-    /** The request carries a paired device's key (headers, or query parameters for event streams). */
-    private boolean authorized(HttpExchange ex, Map<String, String> q) {
+    /**
+     * The request is signed by a paired device or linked computer (headers, or query parameters for event streams;
+     * see {@link Access#verify}). Checked once per request: a signature is only accepted once.
+     */
+    private boolean authorized(HttpExchange ex) {
+        Call call = CALL.get();
+        if (call.authed != null) return call.authed;
         Headers h = ex.getRequestHeaders();
+        Map<String, String> q = query(ex.getRequestURI());
         String device = h.getFirst(Access.DEVICE_HEADER);
-        String key = h.getFirst(Access.KEY_HEADER);
-        if (device == null) device = q.get("deviceId");
-        if (key == null) key = q.get("key");
-        return app.access().valid(device, key);
+        String auth = h.getFirst(Access.AUTH_HEADER);
+        if (device == null) device = q.get(Access.DEVICE_PARAM);
+        if (auth == null) auth = q.get(Access.AUTH_PARAM);
+        URI uri = ex.getRequestURI();
+        boolean ok = app.access().verify(device, auth, ex.getRequestMethod(), Access.target(uri.getRawPath(), uri.getRawQuery()),
+                bodyBytes(ex));
+        call.authed = ok;
+        call.device = ok ? device : null;
+        return ok;
     }
 
     private void requireSignedIn() {
@@ -212,18 +302,20 @@ final class WebServer {
 
     private final Map<String, Long> lastHit = new ConcurrentHashMap<>();
 
-    /** At most one such request per address every {@code ms} (pairing requests, link attempts). */
+    /**
+     * At most one such request per address every {@code ms} (pairing requests, link attempts). IPv6 addresses count
+     * per /64 (one device can use any address in its /64), and old entries are dropped, never the whole table.
+     */
     private void throttle(HttpExchange ex, String what, long ms) {
-        String who = what + " " + ex.getRemoteAddress().getAddress().getHostAddress();
+        String who = what + " " + Net.throttleKey(ex.getRemoteAddress().getAddress());
         long now = System.currentTimeMillis();
+        if (lastHit.size() > 2000) lastHit.values().removeIf(t -> now - t > 60_000);
         Long last = lastHit.put(who, now);
-        if (lastHit.size() > 2000) lastHit.clear();
         if (last != null && now - last < ms) throw new HttpError(429, "Too many requests; try again in a moment.");
     }
 
     private void routes(HttpExchange ex, String method, String path, Map<String, String> q) throws Exception {
         switch (method + " " + path) {
-            case "GET /api/info" -> sendJson(ex, 200, app.info());
             case "GET /api/state" -> sendJson(ex, 200, app.state());
             case "GET /api/speakers" -> sendJson(ex, 200, app.speakers());
             case "GET /api/events" -> events(ex, q, isLocal(ex));
@@ -314,7 +406,7 @@ final class WebServer {
 
     /** A linked computer passing on a library change made through it (see {@link Orchard#announceChange}). */
     private void peerChange(HttpExchange ex, Map<String, Object> c) {
-        String device = ex.getRequestHeaders().getFirst(Access.DEVICE_HEADER);
+        String device = CALL.get().device; // the id that signed this request (checked: not a public route)
         if (device == null || !device.startsWith("pc:") || !app.access().isLinked(device.substring(3))) {
             throw new HttpError(403, "Only linked Orchard computers can send changes");
         }
@@ -342,6 +434,9 @@ final class WebServer {
         String path = Json.str(req, "path");
         if (!WRITE_METHODS.contains(method)) throw new HttpError(400, "Unsupported method");
         validateApplePath(path);
+        // A device could otherwise add (or rename a playlist to) the playlist that proves "this computer is on your
+        // account" for a link it starts itself, and so get this computer's keyring (see AccountLink).
+        if (AccountLink.touchesProofName(path, req.get("body"))) throw new HttpError(403, "That playlist name is reserved by Orchard.");
         Map<String, Object> r = app.engine().api(method, path, req.get("body"));
         int status = r.get("status") instanceof Number n ? n.intValue() : 502;
         String body = Json.str(r, "body");
@@ -414,10 +509,12 @@ final class WebServer {
         if (peer == null) throw new HttpError(400, "Unknown speaker");
         Map<String, Object> load = app.engine().exportQueue();
         load.put("type", "load");
-        HttpRequest request = app.authorize(HttpRequest.newBuilder(URI.create(peer.url() + "/api/cmd")))
+        URI uri = URI.create(peer.url() + "/api/cmd");
+        byte[] payload = Json.write(load).getBytes(StandardCharsets.UTF_8);
+        HttpRequest request = app.authorize(HttpRequest.newBuilder(uri), "POST", uri, payload)
                 .timeout(Duration.ofSeconds(30))
                 .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(Json.write(load)))
+                .POST(HttpRequest.BodyPublishers.ofByteArray(payload))
                 .build();
         HttpResponse<String> resp = http.send(request, HttpResponse.BodyHandlers.ofString());
         if (resp.statusCode() != 200) {
@@ -453,6 +550,8 @@ final class WebServer {
         }
         String ext = path.substring(path.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
         ex.getResponseHeaders().set("Content-Type", TYPES.getOrDefault(ext, "application/octet-stream"));
+        ex.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
+        if (ext.equals("html")) ex.getResponseHeaders().set("Content-Security-Policy", CSP);
         // Browsers keep the files and ask "still this version?" each time; an unchanged file is answered with a
         // bodyless 304, so a phone on weak Wi-Fi doesn't download the whole app again on every start.
         ex.getResponseHeaders().set("Cache-Control", "no-cache");
@@ -502,8 +601,8 @@ final class WebServer {
                     || app.lanAddresses().contains(host))) {
                 return true;
             }
-            String normalized = "http://" + u.getHost() + ":" + port;
-            return app.discovery().peerByUrl(normalized) != null;
+            // A linked computer, at an address that proved it is that computer (its UI controlling this speaker).
+            return app.linkedPeer("http://" + u.getHost() + ":" + port) != null;
         } catch (IllegalArgumentException e) {
             return false;
         }
@@ -520,10 +619,12 @@ final class WebServer {
 
     // ------------------------------------------------------------------ helpers
 
-    private static Map<String, Object> body(HttpExchange ex) throws IOException {
-        byte[] bytes = ex.getRequestBody().readNBytes(MAX_BODY + 1);
-        if (bytes.length > MAX_BODY) throw new HttpError(413, "Request too large");
-        String text = new String(bytes, StandardCharsets.UTF_8);
+    private static byte[] bodyBytes(HttpExchange ex) {
+        return CALL.get().body;
+    }
+
+    private static Map<String, Object> body(HttpExchange ex) {
+        String text = new String(bodyBytes(ex), StandardCharsets.UTF_8);
         if (text.isBlank()) return new LinkedHashMap<>();
         try {
             return Json.parseObject(text);
@@ -538,9 +639,13 @@ final class WebServer {
         if (raw == null) return out;
         for (String part : raw.split("&")) {
             int eq = part.indexOf('=');
-            String k = URLDecoder.decode(eq < 0 ? part : part.substring(0, eq), StandardCharsets.UTF_8);
-            String v = eq < 0 ? "" : URLDecoder.decode(part.substring(eq + 1), StandardCharsets.UTF_8);
-            out.put(k, v);
+            try {
+                String k = URLDecoder.decode(eq < 0 ? part : part.substring(0, eq), StandardCharsets.UTF_8);
+                String v = eq < 0 ? "" : URLDecoder.decode(part.substring(eq + 1), StandardCharsets.UTF_8);
+                out.put(k, v);
+            } catch (IllegalArgumentException e) {
+                throw new HttpError(400, "Bad query string");
+            }
         }
         return out;
     }

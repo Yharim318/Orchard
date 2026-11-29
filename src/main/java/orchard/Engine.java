@@ -67,6 +67,7 @@ final class Engine {
     private final HostLink hostLink;
     private final Consumer<Map<String, Object>> onState;
     private final Consumer<Map<String, Object>> onUi;
+    private final String localToken;
     private final Map<String, Object> state = new LinkedHashMap<>();
 
     private volatile Mode mode;
@@ -74,12 +75,14 @@ final class Engine {
     private volatile String appSession;
     private volatile String engineTargetId; // window mode only
     private volatile String engineSession;  // where Apple's page lives: the app page (embedded) or its own window
+    private volatile String plainAppSession; // window mode: the app page at http://localhost (requests get the token)
     private volatile boolean shuttingDown;
     private volatile boolean signInRequested;
     private volatile Runnable onAppClosed = () -> {};
 
     Engine(CdpClient cdp, List<String> appUrlPrefixes, String script, boolean preferWindow, HostLink hostLink,
-            Consumer<Map<String, Object>> onState, Consumer<Map<String, Object>> onUi) {
+            String localToken, Consumer<Map<String, Object>> onState, Consumer<Map<String, Object>> onUi) {
+        this.localToken = localToken;
         this.cdp = cdp;
         this.appUrlPrefixes = appUrlPrefixes;
         this.script = script;
@@ -112,6 +115,7 @@ final class Engine {
             Log.warn("Could not find the Orchard app window; using a separate Apple Music window.");
             openEngineWindow();
         } else if (preferWindow) {
+            trustPlainAppWindow();
             openEngineWindow();
         } else {
             startEmbedded();
@@ -294,7 +298,9 @@ final class Engine {
         String url = String.valueOf(Json.str(request, "url"));
         boolean responseStage = p.get("responseStatusCode") != null || p.get("responseErrorReason") != null;
         if (!responseStage) {
-            if (url.startsWith(ORCHARD_PREFIX)) {
+            if (session != null && session.equals(plainAppSession)) {
+                addLocalToken(requestId, session, request);
+            } else if (url.startsWith(ORCHARD_PREFIX)) {
                 Thread.startVirtualThread(() -> answerOrchardRequest(requestId, session, request, url));
             } else {
                 cdp.send("Fetch.continueRequest", Json.obj("requestId", requestId), session);
@@ -398,6 +404,40 @@ final class Engine {
     }
 
     // ------------------------------------------------------------------ window mode (fallback)
+
+    /**
+     * With --engine-window the Orchard window is a plain page at http://localhost:&lt;port&gt;/, talking to the
+     * server directly. The server trusts only requests carrying {@link WebServer#LOCAL_HEADER} (any program here can
+     * connect from 127.0.0.1), so that window's requests get it added on the way out.
+     */
+    private void trustPlainAppWindow() {
+        String prefix = appUrlPrefixes.stream().filter(u -> u.startsWith("http://")).findFirst().orElse(null);
+        if (prefix == null) return;
+        try {
+            Map<String, Object> attached = cdp.call("Target.attachToTarget",
+                    Json.obj("targetId", appTargetId, "flatten", true), null);
+            String session = Json.str(attached, "sessionId");
+            plainAppSession = session;
+            cdp.call("Fetch.enable", Json.obj("patterns", List.of(
+                    Json.obj("urlPattern", prefix + "*", "requestStage", "Request"))), session);
+            cdp.call("Page.reload", null, session); // requests made before this point had no token
+        } catch (RuntimeException e) {
+            Log.warn("Could not prepare the Orchard window: " + e.getMessage());
+        }
+    }
+
+    /** Passes on a request of the plain (window-mode) Orchard window, marked as this computer's own window. */
+    private void addLocalToken(String requestId, String session, Map<String, Object> request) {
+        List<Object> headers = new ArrayList<>();
+        Map<String, Object> given = Json.map(request.get("headers"));
+        if (given != null) {
+            given.forEach((k, v) -> {
+                if (!k.equalsIgnoreCase(WebServer.LOCAL_HEADER)) headers.add(Json.obj("name", k, "value", String.valueOf(v)));
+            });
+        }
+        headers.add(Json.obj("name", WebServer.LOCAL_HEADER, "value", localToken));
+        cdp.send("Fetch.continueRequest", Json.obj("requestId", requestId, "headers", headers), session);
+    }
 
     private synchronized void openEngineWindow() {
         mode = Mode.WINDOW;

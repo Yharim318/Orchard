@@ -25,6 +25,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiPredicate;
 
 /**
  * Finds Orchard computers (and other Orchard phones), speaking the desktop's discovery: a UDP heartbeat
@@ -59,6 +60,9 @@ final class Discovery {
     /** Looking around covers at most this many addresses (a /22, e.g. eero's 192.168.4.0–192.168.7.255). */
     private static final int MAX_LOOK = 1024;
     private static final int MAX_REMEMBERED = 16;
+    /** Anything on the network can send heartbeats under any id: these bound what it can make us keep. */
+    private static final int MAX_IDS = 256;
+    private static final int MAX_ADDRESSES_PER_ID = 8;
 
     record Peer(String id, String name, String url, long lastSeen) {}
 
@@ -67,7 +71,17 @@ final class Discovery {
     private final int httpPort;
     private final File rememberFile;
     private final Runnable onChange;
+    /**
+     * Every address each id was heard at lately. A heartbeat proves nothing (anyone can claim a linked computer's id),
+     * so a new address never replaces a known one: all are kept, and the one used is picked by {@link #choose},
+     * preferring an address that proved it is that computer ({@link PeerTrust}).
+     */
+    private final Map<String, Map<String, Peer>> heardAt = new ConcurrentHashMap<>();
+    /** The address in use for each id (what {@link #peers} returns). */
     private final Map<String, Peer> peers = new ConcurrentHashMap<>();
+    private volatile BiPredicate<String, String> proven = (id, url) -> false;
+    /** Proven addresses already moved to the front of {@link #remembered} in this run. */
+    private final Set<String> promoted = ConcurrentHashMap.newKeySet();
     private final Set<String> joined = new HashSet<>();
     /** "host:port" where Orchards were found (newest first), also from earlier runs. */
     private final List<String> remembered = new ArrayList<>();
@@ -146,6 +160,23 @@ final class Discovery {
         return null;
     }
 
+    /** Every (id, address) heard lately, for {@link PeerTrust} to challenge. */
+    List<PeerTrust.Candidate> candidates() {
+        List<PeerTrust.Candidate> out = new ArrayList<>();
+        heardAt.forEach((id, byUrl) -> byUrl.keySet().forEach(url -> out.add(new PeerTrust.Candidate(id, url))));
+        return out;
+    }
+
+    /** Which addresses are proven (preferred over any other address heard for the same id). */
+    void setProven(BiPredicate<String, String> p) {
+        proven = p;
+    }
+
+    /** Picks the addresses again (call when what is proven changed). */
+    void refresh() {
+        if (choose()) onChange.run();
+    }
+
     // ------------------------------------------------------------------ heartbeats
 
     private synchronized void joinInterfaces() {
@@ -204,7 +235,54 @@ final class Discovery {
 
     private void expire() {
         long now = System.currentTimeMillis();
-        if (peers.values().removeIf(p -> now - p.lastSeen() > EXPIRY_MS)) onChange.run();
+        boolean changed;
+        synchronized (this) {
+            for (Map<String, Peer> byUrl : heardAt.values()) byUrl.values().removeIf(p -> now - p.lastSeen() > EXPIRY_MS);
+            heardAt.values().removeIf(Map::isEmpty);
+            changed = choose();
+        }
+        if (changed) onChange.run();
+    }
+
+    /**
+     * Picks one address per id: a proven one first, then a direct LAN address over Tailscale over anything else; on a
+     * tie the one in use keeps its place while it's heard, else the most recently heard. True if anything changed.
+     */
+    private synchronized boolean choose() {
+        long now = System.currentTimeMillis();
+        boolean changed = peers.keySet().retainAll(heardAt.keySet());
+        for (Map.Entry<String, Map<String, Peer>> e : heardAt.entrySet()) {
+            Peer current = peers.get(e.getKey());
+            Peer best = null;
+            for (Peer p : e.getValue().values()) if (best == null || better(p, best, current, now)) best = p;
+            if (best == null) {
+                changed |= peers.remove(e.getKey()) != null;
+                continue;
+            }
+            peers.put(e.getKey(), best);
+            String entry = host(best.url()) + ":" + best.url().substring(best.url().lastIndexOf(':') + 1);
+            if (proven.test(best.id(), best.url())) {
+                if (promoted.add(entry)) remember(entry, true); // (once per run: not on every heartbeat)
+            } else if (current == null || !current.url().equals(best.url())) {
+                remember(entry, false);
+            }
+            if (current == null || !current.url().equals(best.url()) || !current.name().equals(best.name())) {
+                changed = true;
+                Log.info("Found speaker: " + best.name() + " at " + best.url());
+            }
+        }
+        return changed;
+    }
+
+    private boolean better(Peer a, Peer b, Peer current, long now) {
+        boolean pa = proven.test(a.id(), a.url()), pb = proven.test(b.id(), b.url());
+        if (pa != pb) return pa;
+        int ra = rank(a.url()), rb = rank(b.url());
+        if (ra != rb) return ra < rb;
+        boolean ca = current != null && current.url().equals(a.url()) && now - a.lastSeen() < PREFER_MS;
+        boolean cb = current != null && current.url().equals(b.url()) && now - b.lastSeen() < PREFER_MS;
+        if (ca != cb) return ca;
+        return a.lastSeen() > b.lastSeen();
     }
 
     private void receiveLoop() {
@@ -235,18 +313,20 @@ final class Discovery {
         if (rawName != null && rawName.length() > 60) rawName = rawName.substring(0, 60);
         String name = rawName == null || rawName.isEmpty() ? from.getHostAddress() : rawName;
         long now = System.currentTimeMillis();
-        Peer prev = peers.get(id);
-        // Heard on two addresses (Wi-Fi and Tailscale): keep the better one while it keeps answering.
-        if (prev != null && !prev.url().equals(url) && now - prev.lastSeen() < PREFER_MS && rank(prev.url()) <= rank(from)) {
-            return;
+        boolean isNew;
+        synchronized (this) {
+            Map<String, Peer> byUrl = heardAt.get(id);
+            if (byUrl == null) {
+                if (heardAt.size() >= MAX_IDS) return;
+                byUrl = new ConcurrentHashMap<>();
+                heardAt.put(id, byUrl);
+            }
+            isNew = !byUrl.containsKey(url);
+            if (isNew && byUrl.size() >= MAX_ADDRESSES_PER_ID) return;
+            byUrl.put(url, new Peer(id, name, url, now));
         }
-        peers.put(id, new Peer(id, name, url, now));
-        if (prev == null || !prev.url().equals(url)) remember(from.getHostAddress() + ":" + port);
-        if (prev == null || !prev.url().equals(url) || !prev.name().equals(name)) {
-            Log.info("Found speaker: " + name + " at " + url);
-            onChange.run();
-            if (prev == null) sendTo(from, packet()); // introduce ourselves at once
-        }
+        if (choose()) onChange.run();
+        if (isNew) sendTo(from, packet()); // introduce ourselves at once
     }
 
     // ------------------------------------------------------------------ asking directly
@@ -366,12 +446,21 @@ final class Discovery {
         }
     }
 
-    /** Keeps where an Orchard was found ("host:port", newest first), on disk for the next start. */
-    private void remember(String entry) {
+    /**
+     * Keeps where an Orchard was found ("host:port"), on disk for the next start. A proven linked computer goes to the
+     * front; an address nothing has proven only fills a free place, so made-up heartbeats can't push your computers
+     * out of the list.
+     */
+    private void remember(String entry, boolean isProven) {
         synchronized (remembered) {
-            if (!remembered.isEmpty() && remembered.get(0).equals(entry)) return;
-            remembered.remove(entry);
-            remembered.add(0, entry);
+            if (isProven) {
+                if (!remembered.isEmpty() && remembered.get(0).equals(entry)) return;
+                remembered.remove(entry);
+                remembered.add(0, entry);
+            } else {
+                if (remembered.contains(entry) || remembered.size() >= MAX_REMEMBERED) return;
+                remembered.add(entry);
+            }
             while (remembered.size() > MAX_REMEMBERED) remembered.remove(remembered.size() - 1);
             if (rememberFile == null) return;
             try {

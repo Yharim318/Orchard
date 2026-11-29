@@ -49,7 +49,9 @@ async function ask() {
     say(esc(e.message), 'Try again');
     return;
   }
-  say(`Waiting for someone to click <b>Allow</b> in the Orchard window on ${pc}…`);
+  say(`Waiting for someone to click <b>Allow</b> in the Orchard window on ${pc}…<br>
+    It should show the code <b class="pair-code">${esc(req.code)}</b>. If it shows a different code, that request isn't
+    from this device: don't allow it.`);
   const poll = async () => {
     let r;
     try {
@@ -58,10 +60,13 @@ async function ask() {
       polling = setTimeout(poll, 4000); // the computer may be busy or restarting
       return;
     }
-    if (r.status === 'approved' && r.key) {
-      setDeviceKey(r.key);
+    const key = r.status === 'approved' ? req.keyFrom(r) : null;
+    if (key) {
+      setDeviceKey(key);
       say('Allowed. Opening Orchard…');
       location.reload();
+    } else if (r.status === 'approved') {
+      say(`Something went wrong receiving access from ${pc}.`, 'Ask again');
     } else if (r.status === 'denied') {
       say(`Access was denied on ${pc}.`, 'Ask again');
     } else if (r.status === 'expired') {
@@ -87,11 +92,15 @@ function nextPrompt() {
   promptId = r.id;
   const what = r.kind === 'phone' ? 'phone' : r.kind === 'tablet' ? 'tablet' : 'device';
   let answered = false;
+  // The name is whatever the asking device says it is, so it proves nothing: the code (shown on the device too) and
+  // the address are what tell your phone from a look-alike request.
   prompt = openDialog(`
     <h2 class="dlg-title">Allow “${esc(r.name)}”?</h2>
-    <p class="dlg-text">A ${what} on your network wants to use Orchard. If you allow it, it can play music here and see
-      and edit your Apple Music library, on every computer signed in to this account. Only allow devices you know.</p>
-    <footer class="dlg-foot"><button class="btn ghost" data-deny>Deny</button><button class="btn primary" data-allow>Allow</button></footer>`,
+    <p class="dlg-text">A ${what} at <b>${esc(r.address || 'an unknown address')}</b> wants to use Orchard. Its screen should
+      show the code <b class="pair-code">${esc(r.code || '')}</b>. Only allow it if the code matches the device in your hand.</p>
+    <p class="dlg-text">If you allow it, it can play music here and see and edit your Apple Music library, on every
+      computer signed in to this account.</p>
+    <footer class="dlg-foot"><button class="btn ghost" data-deny>Deny</button><button class="btn primary" data-allow disabled>Allow</button></footer>`,
   {
     onClose: () => {
       const id = promptId;
@@ -107,7 +116,10 @@ function nextPrompt() {
     if (prompt) prompt.close();
     setTimeout(nextPrompt, 300);
   };
-  prompt.el.querySelector('[data-allow]').addEventListener('click', () => decide(true));
+  const allow = prompt.el.querySelector('[data-allow]');
+  allow.addEventListener('click', () => decide(true));
+  // A moment to read the code first, so a request timed to pop up as you click elsewhere can't take that click.
+  setTimeout(() => { allow.disabled = false; }, 1500);
   prompt.el.querySelector('[data-deny]').addEventListener('click', () => decide(false));
 }
 

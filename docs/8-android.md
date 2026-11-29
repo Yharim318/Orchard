@@ -176,8 +176,9 @@ curl -L "https://api.adoptium.net/v3/binary/latest/17/ga/linux/x64/jdk/hotspot/n
 Then:
 
 ```bash
-android/build.sh             # → build/orchard.apk (debug: both pages can be inspected, see below)
-android/build.sh --release   # not debuggable
+android/build.sh             # → build/orchard.apk (release: not debuggable)
+android/build.sh --debug     # debug: both pages can be inspected (see below); anything with ADB access can then
+                             # read the app's data (its keys, the Apple Music sign-in), so put a release build back after
 ```
 
 The version is the desktop's `Orchard.VERSION` (versionCode `major*10000 + minor*100 + patch`).
@@ -231,7 +232,7 @@ from that source when asked. With USB debugging on and Android platform-tools on
 If something doesn't work, these show what's happening:
 
 - **Logs**: `adb logcat -s Orchard` (state changes, linking, the sound handling, errors).
-- **Inspect the pages** (debug builds): on the computer open `chrome://inspect` (or `edge://inspect`); both the
+- **Inspect the pages** (debug builds, `android/build.sh --debug`): on the computer open `chrome://inspect` (or `edge://inspect`); both the
   UI page and Apple's page are listed.
 
 | Symptom | Where to look |

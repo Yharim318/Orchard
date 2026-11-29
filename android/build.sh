@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Builds the Orchard Android app into build/orchard.apk (the repository's build/ folder, next to orchard.jar).
-#   android/build.sh             debug build (default): Apple's page can be inspected from chrome://inspect
-#   android/build.sh --release   release build (not debuggable)
+#   android/build.sh             release build (default): not debuggable
+#   android/build.sh --debug     debug build: Apple's page can be inspected from chrome://inspect, and anything with
+#                                ADB access can read the app's data (its keys, your Apple Music sign-in). Install a
+#                                debug build only while debugging, and put a release build back afterwards.
 # Anything after that goes to Gradle (the release workflow adds -PorchardRelease=true: a build that updates itself).
 # Needs a JDK 17+ and the Android SDK (ANDROID_HOME, default ~/android-sdk). See docs/8-android.md.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-variant=debug
-if [[ "${1:-}" == "--release" ]]; then variant=release; shift; fi
+variant=release
+if [[ "${1:-}" == "--debug" ]]; then variant=debug; shift; fi
+if [[ "${1:-}" == "--release" ]]; then variant=release; shift; fi # (the old way to ask for it; still accepted)
 
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/android-sdk}}"
 if [[ ! -d "$SDK/platforms" ]]; then
@@ -55,3 +58,6 @@ task="assemble${variant^}"
 mkdir -p ../build
 cp "app/build/outputs/apk/$variant/app-$variant.apk" ../build/orchard.apk
 echo "Built build/orchard.apk ($variant)"
+if [[ "$variant" == debug ]]; then
+  echo "Note: a debug build lets anything with ADB access read Orchard's data. Reinstall a release build when done." >&2
+fi

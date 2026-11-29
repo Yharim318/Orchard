@@ -24,7 +24,7 @@ Served by `WebServer` on port 8787. Phones call these directly; the app window c
 
 | Method & path | Body / query | Response | Notes |
 |---------------|--------------|----------|-------|
-| `GET /api/info` | | `{id, name, version, hostname, port, lanUrls[], remotes[{url, kind, adapter}]}` | `kind` is `lan`, `tailscale` or `public`. |
+| `GET /api/info` | | `{id, name, version, hostname, port, lanUrls[], remotes[{url, kind, adapter}]}` | `kind` is `lan`, `tailscale` or `public`. No key needed, but unpaired callers only get `{id, name, version, port}`. |
 | `GET /api/state` | | [player state](#player-state-object) | Same as the `state` event. |
 | `GET /api/speakers` | | `[{id, name, url, self}]` | `url` is null for this computer. |
 | `GET /api/events` | `?deviceId=&name=&kind=` | SSE stream | See [live events](#live-events). Registers the caller as a device. |
@@ -38,12 +38,13 @@ Served by `WebServer` on port 8787. Phones call these directly; the app window c
 | `POST /api/signout` | | `{ok:true}` | MusicKit `unauthorize`; clears the catalog cache. |
 | `POST /api/engine-window` | | `{ok:true}` | Toggles Apple's page (same as Ctrl+Shift+A). |
 | `POST /api/transfer` | `{to: "http://ip:port"}` | `{ok:true, speaker}` | Hand playback to a linked computer and pause here. |
-| `POST /api/peer/change` | a `change` event (library kind) | `{ok:true}` | Linked computers only (`pc:` key, `Access.isLinked`). A library change made through that computer; rebuilt from checked fields and broadcast here as `change`, not passed on further. |
+| `POST /api/peer/change` | a `change` event (library kind) | `{ok:true}` | Linked computers only (signed as `pc:<id>`, `Access.isLinked`). A library change made through that computer; rebuilt from checked fields and broadcast here as `change`, not passed on further. |
+| `POST /api/peer/verify` | `{from, nonce}` | `{id, proofs[]}` | Proves this computer holds the keyring it swapped when linking: `proofs` = base64url(HMAC(secret, "orchard-peer-v2\|" + from + "\|" + id + "\|" + nonce)) for each secret. Asked by `PeerTrust` before an address is used for a linked computer. No key needed. |
 | `GET /api/update`, `POST /api/update` | `{enabled}` / `{action:"check"\|"restart"}` | updater status | See `Updater.java`. |
 | `GET /api/access` | | `{paired, local, signedIn, name}` | Whether the caller's key works here. No key needed. |
-| `POST /api/pair/request` | `{deviceId, name, kind}` | `{id, secret}` | A device asks for access; the Orchard window shows Allow / Deny. No key needed. |
-| `GET /api/pair/status` | `?id=&secret=` | `{status: pending\|approved\|denied\|expired, key?}` | The asking device collects its key. No key needed. |
-| `POST /api/pair/claim` | `{code, deviceId, name}` | `{deviceId, key}` | Trades a QR invite code for a key. No key needed. |
+| `POST /api/pair/request` | `{deviceId, name, kind, pub}` | `{id, secret}` | A device asks for access; `pub` is a one-off X25519 public key (base64url). The Orchard window shows Allow / Deny with the device's address and a 6-digit code (`Access.confirmCode(id, pub)`) that the device shows too. At most 8 waiting, 2 per address. Device ids starting `pc:` are refused. No key needed. |
+| `GET /api/pair/status` | `?id=&secret=` | `{status: pending\|approved\|denied\|expired}`; approved adds `{deviceId, pub, wrapped}` | The asking device collects its key, encrypted: `wrapped` = key XOR HMAC(X25519(its private key, `pub`), "orchard-wrap-v2:" + deviceId + "\|" + id). No key needed. |
+| `POST /api/pair/claim` | `{proof, deviceId, name}` | `{deviceId, wrapped}` | Trades a QR invite for a key. `proof` = HMAC(code, "orchard-claim-v2:" + deviceId); `wrapped` = key XOR HMAC(code, "orchard-wrap-v2:" + deviceId). The code itself never crosses the network (it's in the QR address's `#pair=` fragment). Each invite works once. No key needed. |
 | `POST /api/pair/invite` | | `{code, expires}` | **This computer only.** The invite in the QR code (10 min). |
 | `GET /api/pair/pending`, `POST /api/pair/decide` | `{id, allow}` | | **This computer only.** Requests waiting for an answer; answer one. |
 | `POST /api/pair/reset` | | `{ok:true}` | **This computer only.** Forget every paired device and linked computer. |
@@ -53,15 +54,27 @@ Served by `WebServer` on port 8787. Phones call these directly; the app window c
 
 **Access rules** (`WebServer.hostAllowed` / `originAllowed`): Host header must be `localhost`, an IP, `*.local`,
 `*.ts.net` or this computer's name; if an `Origin` header is present it must be the same origin as the Host,
-one of our own addresses on our port, or a known Orchard peer.
+one of our own addresses on our port, or a linked Orchard computer at an address it has proven (`PeerTrust`).
 
-**Keys** (`Access.java`): every `/api` request that doesn't come from this computer (127.0.0.1, which includes the
-Orchard window) needs `X-Orchard-Device: <deviceId>` and `X-Orchard-Key: <key>` headers (event streams:
-`?deviceId=&key=`), except the "no key needed" rows above and `GET /api/artwork/<id>` images. A key is
+**The Orchard window** is recognised by `X-Orchard-Local: <token>`, a random secret made at every start and held
+only in memory (`Orchard.localToken`). `HostLink.forward` adds it to the window's requests (in `--engine-window`
+mode, `Engine` adds it to the plain window's requests over DevTools). Coming from 127.0.0.1 is not enough: any
+program on the computer can connect from there.
+
+**Keys** (`Access.java`): every other `/api` request needs to be signed by a paired device or linked computer,
+except the "no key needed" rows above and `GET /api/artwork/<id>` images. A device's key is
 base64url(HMAC-SHA256(secret, "orchard-device-v1:" + deviceId)) under any secret in this computer's keyring
 (`<data>/access.json`). Linked computers merge keyrings, so keys work on all of them. Orchard computers call each
-other as device `pc:<speaker id>`. Without a valid key the answer is `401 {"error", "pair": true}`, and the UI shows
-the pairing screen (`pairing.js`).
+other as device `pc:<speaker id>`.
+
+The key itself is never sent. A request carries `X-Orchard-Device: <deviceId>` and
+`X-Orchard-Auth: v2.<time ms>.<nonce>.<signature>` (event streams: query parameters `od=` and `oa=`), where the
+signature is base64url(HMAC-SHA256(key, "orchard-req-v2\n" + METHOD + "\n" + target + "\n" + time + "\n" +
+nonce + "\n" + hex(SHA-256(body))). `target` is the raw path plus the raw query without `od`/`oa`. The time must be
+within 10 minutes of the server's, and each nonce is accepted once, so a captured request can't be replayed or
+altered. `web/js/sig.js` does the same in the browser (in plain JS: pages on `http://` have no `crypto.subtle`).
+Without a valid signature the answer is `401 {"error", "pair": true, "time"}`: `time` lets a device whose clock is
+off sign again with the server's clock. The UI then shows the pairing screen (`pairing.js`) if it isn't paired.
 
 ---
 
@@ -237,8 +250,11 @@ A newly seen peer also gets an immediate unicast reply, so one-sided `--peer` se
 
 Receivers also accept `"app":"juice"` from speakers still running a build from before the rename.
 
-The receiver builds the peer URL from the packet's *source address* and `port`. A computer heard on both a LAN
-and a Tailscale address keeps the LAN one while it is still answering (within 7 s).
+The receiver builds the peer URL from the packet's *source address* and `port`. A packet proves nothing (anyone
+on the network can send one, under any id), so `Discovery` keeps every address heard for an id (up to 8 per id, 256
+ids) and picks one: an address proven by `PeerTrust` first, then a LAN address over Tailscale over anything else.
+On a tie the address in use keeps its place while it is still answering (within 7 s). A linked computer is only
+listed, sent commands or relayed at a proven address.
 
 ---
 

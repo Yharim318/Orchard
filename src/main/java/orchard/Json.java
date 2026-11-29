@@ -129,9 +129,17 @@ public final class Json {
 
     // ------------------------------------------------------------------ parsing
 
+    /**
+     * Deepest nesting accepted. The parser is recursive and parses data from the network (some of it before any key
+     * is checked): without a limit, a request of a few hundred KB of "[[[[…" overflows the stack, which on Android
+     * kills the whole app.
+     */
+    static final int MAX_DEPTH = 256;
+
     private static final class Parser {
         final String s;
         int i;
+        int depth;
 
         Parser(String s) {
             this.s = s;
@@ -169,12 +177,18 @@ public final class Json {
             return v;
         }
 
+        void enter() {
+            if (++depth > MAX_DEPTH) throw err("Nested too deeply");
+        }
+
         Map<String, Object> object() {
+            enter();
             Map<String, Object> m = new LinkedHashMap<>();
             i++; // {
             ws();
             if (i < s.length() && s.charAt(i) == '}') {
                 i++;
+                depth--;
                 return m;
             }
             while (true) {
@@ -189,17 +203,22 @@ public final class Json {
                 ws();
                 if (i >= s.length()) throw err("Unterminated object");
                 char c = s.charAt(i++);
-                if (c == '}') return m;
+                if (c == '}') {
+                    depth--;
+                    return m;
+                }
                 if (c != ',') throw err("Expected ',' or '}'");
             }
         }
 
         List<Object> array() {
+            enter();
             List<Object> l = new ArrayList<>();
             i++; // [
             ws();
             if (i < s.length() && s.charAt(i) == ']') {
                 i++;
+                depth--;
                 return l;
             }
             while (true) {
@@ -208,7 +227,10 @@ public final class Json {
                 ws();
                 if (i >= s.length()) throw err("Unterminated array");
                 char c = s.charAt(i++);
-                if (c == ']') return l;
+                if (c == ']') {
+                    depth--;
+                    return l;
+                }
                 if (c != ',') throw err("Expected ',' or ']'");
             }
         }

@@ -81,4 +81,26 @@ final class Net {
     static boolean isIpLiteral(String host) {
         return host.matches("\\d{1,3}(\\.\\d{1,3}){3}") || host.startsWith("[") || host.contains(":");
     }
+
+    /**
+     * An address on a private network: loopback, home/office ranges (10/8, 172.16/12, 192.168/16, link-local), the
+     * 100.64/10 range Tailscale and carrier NAT use, or an IPv6 unique-local / link-local address. Not a public one.
+     */
+    static boolean isPrivate(java.net.InetAddress a) {
+        if (a == null) return false;
+        if (a.isLoopbackAddress() || a.isSiteLocalAddress() || a.isLinkLocalAddress()) return true;
+        byte[] b = a.getAddress();
+        if (b.length == 4) return (b[0] & 0xff) == 100 && (b[1] & 0xc0) == 64;
+        return (b[0] & 0xfe) == 0xfc; // fc00::/7 (Tailscale's IPv6 addresses are in fd7a:115c:a1e0::/48)
+    }
+
+    /** Who a request comes from, for rate limits: an IPv4 address, or an IPv6 /64 (one device can use any of those). */
+    static String throttleKey(java.net.InetAddress a) {
+        if (a == null) return "?";
+        byte[] b = a.getAddress();
+        if (b.length != 16) return a.getHostAddress();
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 8; i += 2) sb.append(Integer.toHexString(((b[i] & 0xff) << 8) | (b[i + 1] & 0xff))).append(':');
+        return sb.append(":/64").toString();
+    }
 }

@@ -251,8 +251,9 @@ function currentOutput(s) {
   const o = s.outputs.find((x) => x.id === s.output);
   if (!o) return null;
   // "Headphones (WH-1000XM6)" → "WH-1000XM6"; "Speakers (Realtek(R) Audio)" → "Realtek(R) Audio".
-  const m = o.label.match(/^[^(]+\((.+)\)$/);
-  return { name: m ? m[1] : o.label, headphones: isHeadphones(o.label) };
+  const label = typeof o.label === 'string' ? o.label : ''; // another speaker reports these
+  const m = label.match(/^[^(]+\((.+)\)$/);
+  return { name: m ? m[1] : label, headphones: isHeadphones(label) };
 }
 
 /** Full-screen player header: "Playing on <speaker> · <output>", which also opens the device picker. */
@@ -860,14 +861,16 @@ function pairingHtml() {
 }
 
 /**
- * In the Orchard window the QR code carries an invite (?pair=…), so a phone that scans it is paired at once;
- * typing the address instead makes the phone ask, and this window shows Allow / Deny.
+ * In the Orchard window the QR code carries an invite (#pair=…), so a phone that scans it is paired at once;
+ * typing the address instead makes the phone ask, and this window shows Allow / Deny. The invite is in the
+ * #fragment, which a browser never sends anywhere: it only crosses from this screen to the phone's camera. It works
+ * once; the code changes after a phone used it.
  */
 async function qrUrl(url) {
   if (!HOST_PROXY) return url;
   try {
     const { code } = await pairInvite();
-    return `${url}${url.includes('?') ? '&' : '?'}pair=${encodeURIComponent(code)}`;
+    return `${url.replace(/#.*$/, '')}#pair=${encodeURIComponent(code)}`;
   } catch (e) {
     return url; // not signed in yet: the phone will ask instead
   }

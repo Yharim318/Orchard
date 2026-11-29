@@ -314,13 +314,26 @@ final class Engine {
         s.setAllowContentAccess(false);
         s.setUserAgentString(view.getSettings().getUserAgentString());
         CookieManager.getInstance().setAcceptThirdPartyCookies(child, true);
+        Dialog d = new Dialog(a, android.R.style.Theme_Material_NoActionBar);
+        // The window has no address bar, so it may only ever show Apple's own pages (its sign-in): a script on Apple's
+        // page can't use it to show some other site's look-alike "Apple ID" form full-screen.
         child.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
-                return !"https".equals(request.getUrl().getScheme()); // no app intents from the sign-in window
+                if (!"https".equals(request.getUrl().getScheme())) return true; // no app intents from the sign-in window
+                return request.isForMainFrame() && !appleHost(request.getUrl());
+            }
+
+            @Override
+            public void onPageStarted(WebView v, String url, android.graphics.Bitmap favicon) {
+                Uri u = url == null ? null : Uri.parse(url);
+                if (u != null && !"about".equals(u.getScheme()) && !appleHost(u)) {
+                    Log.warn("Closed a window Apple's page opened for " + u.getHost() + " (only Apple's own pages may open).");
+                    v.stopLoading();
+                    if (popup == d) dismissPopup();
+                }
             }
         });
-        Dialog d = new Dialog(a, android.R.style.Theme_Material_NoActionBar);
         child.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onCloseWindow(WebView w) {

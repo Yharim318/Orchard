@@ -24,7 +24,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
 import javax.crypto.Cipher;
 import javax.crypto.KeyAgreement;
@@ -66,6 +65,13 @@ final class AccountLink {
     private static final long SESSION_MS = 4 * 60_000;
     private static final long RETRY_MS = 10 * 60_000;
     private static final int MAX_SESSIONS = 4;
+    /**
+     * Starting a link adds a playlist to the user's library, and anything on the network can announce itself as an
+     * Orchard computer under as many made-up ids as it likes. So link attempts run one at a time, at most one a minute.
+     */
+    private static final long MIN_GAP_MS = 60_000;
+    /** A pairing playlist only counts if it was added to the library this recently (it was just made). */
+    private static final long PROOF_AGE_MS = 60 * 60_000;
 
     private final String selfId;
     private final String selfName;
@@ -78,7 +84,7 @@ final class AccountLink {
     private final Set<String> linking = ConcurrentHashMap.newKeySet();
     private final Map<String, Long> lastTry = new ConcurrentHashMap<>();
     private final Map<String, Long> firstSeen = new ConcurrentHashMap<>();
-    private final Map<String, Long> lastCheck = new ConcurrentHashMap<>();
+    private volatile long lastStart;
     private final ExecutorService work = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "account-link-work");
         t.setDaemon(true);
@@ -127,36 +133,26 @@ final class AccountLink {
         }
     }
 
-    void start(Supplier<List<Peer>> peers, Predicate<Peer> checkStillLinked) {
+    /** Links with Orchards heard on the network; whether a linked one still is one is checked by {@link PeerTrust}. */
+    void start(Supplier<List<Peer>> peers) {
         timer.scheduleWithFixedDelay(() -> {
             try {
-                tick(peers.get(), checkStillLinked);
+                tick(peers.get());
             } catch (RuntimeException e) {
                 Log.debug("Link check failed: " + e);
             }
         }, 3, 5, TimeUnit.SECONDS);
     }
 
-    private void tick(List<Peer> peers, Predicate<Peer> checkStillLinked) {
+    private void tick(List<Peer> peers) {
         long now = System.currentTimeMillis();
         sweep();
         Set<String> present = ConcurrentHashMap.newKeySet();
         for (Peer p : peers) {
             present.add(p.id());
             firstSeen.putIfAbsent(p.id(), now);
-            if (access.isLinked(p.id())) {
-                if (now - lastCheck.getOrDefault(p.id(), 0L) > 2 * 60_000) {
-                    lastCheck.put(p.id(), now);
-                    work.execute(() -> {
-                        if (!checkStillLinked.test(p)) {
-                            Log.info(p.name() + " no longer accepts this phone; checking the account again.");
-                            access.unlink(p.id());
-                        }
-                    });
-                }
-                continue;
-            }
-            if (!signedIn.getAsBoolean() || linking.contains(p.id())) continue;
+            if (access.isLinked(p.id())) continue;
+            if (!signedIn.getAsBoolean() || !linking.isEmpty() || now - lastStart < MIN_GAP_MS) continue;
             if (now - lastTry.getOrDefault(p.id(), 0L) < RETRY_MS) continue;
             if (!supported()) {
                 if (!warnedUnsupported) {
@@ -169,6 +165,8 @@ final class AccountLink {
             if (!first && now - firstSeen.get(p.id()) < 45_000) continue;
             if (!first && sessions.values().stream().anyMatch(s -> s.peerId.equals(p.id()))) continue;
             lastTry.put(p.id(), now);
+            lastStart = now;
+            linking.add(p.id()); // (taken here, so the next tick doesn't start a second attempt meanwhile)
             work.execute(() -> link(p));
         }
         firstSeen.keySet().retainAll(present);
@@ -177,7 +175,7 @@ final class AccountLink {
     // ------------------------------------------------------------------ initiator
 
     boolean link(Peer peer) {
-        if (!linking.add(peer.id())) return false;
+        linking.add(peer.id());
         String ownPlaylist = null;
         try {
             if (peer.id().equals(selfId) || !Access.validDeviceId(peer.id())) return false;
@@ -208,7 +206,6 @@ final class AccountLink {
             Map<String, Object> theirs = Json.parseObject(open(k, Json.str(done, "box")));
             access.merge(Json.list(theirs.get("keys")));
             access.markLinked(peer.id());
-            lastCheck.put(peer.id(), System.currentTimeMillis());
             Log.info("Linked with " + peer.name() + ": it uses the same Apple Music account.");
             return true;
         } catch (Exception e) {
@@ -284,7 +281,6 @@ final class AccountLink {
             String reply = seal(s.k, Json.obj("keys", access.exportKeys()));
             access.merge(Json.list(theirs.get("keys")));
             access.markLinked(s.peerId);
-            lastCheck.put(s.peerId, System.currentTimeMillis());
             Log.info("Linked with " + s.peerName + ": it uses the same Apple Music account.");
             return Json.obj("box", reply);
         } finally {
@@ -349,7 +345,7 @@ final class AccountLink {
                     if (status != 200) throw new IllegalStateException("Apple Music didn't list the library (" + status + ")");
                     Map<String, Object> body = Json.parseObject(Json.str(r, "body"));
                     for (Object o : Json.list(body.get("data"))) {
-                        if (name.equals(Json.str(Json.map(Json.map(o).get("attributes")), "name"))) return true;
+                        if (isProof(Json.map(Json.map(o).get("attributes")), name)) return true;
                     }
                     next = Json.str(body, "next");
                     if (next != null && !next.startsWith("/v1/")) next = null;
@@ -368,6 +364,32 @@ final class AccountLink {
     }
 
     /** Plain HTTP to the other device's Orchard. */
+    /**
+     * A playlist that counts as the proof: the right name, and one this account made just now. Not someone else's
+     * playlist that was once added to this library (a public or collaborative one, whose owner could rename it to
+     * the proof's name), and not an old playlist renamed.
+     */
+    static boolean isProof(Map<String, Object> attributes, String name) {
+        if (attributes == null || !name.equals(Json.str(attributes, "name"))) return false;
+        if (Boolean.TRUE.equals(attributes.get("hasCatalog")) || Boolean.FALSE.equals(attributes.get("canEdit"))) return false;
+        String added = Json.str(attributes, "dateAdded");
+        if (added != null) {
+            try {
+                long at = java.time.Instant.parse(added).toEpochMilli();
+                if (Math.abs(System.currentTimeMillis() - at) > PROOF_AGE_MS) return false;
+            } catch (RuntimeException e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** True if an Apple Music write (from {@code /api/am}) would create or rename a playlist to a pairing proof's name. */
+    static boolean touchesProofName(String path, Object body) {
+        String text = (String.valueOf(path) + " " + Json.write(body)).toLowerCase(java.util.Locale.ROOT);
+        return text.contains("orchard pairing") || text.contains("orchard%20pairing") || text.contains("orchard+pairing");
+    }
+
     static Transport httpTransport() {
         return (base, path, body, timeoutMs) -> {
             HttpURLConnection c = (HttpURLConnection) new URL(base + path).openConnection();

@@ -104,6 +104,10 @@ final class LanServer {
 
     private static final int MAX_HEADER = 16 << 10;
     private static final int MAX_CONNECTIONS = 64;
+    /** A request (headers and body) must arrive within this long: a client trickling bytes can't hold a slot. */
+    private static final long REQUEST_DEADLINE_MS = 20_000;
+    /** Bodies being received at once may take this much memory in total (they are read before any key is checked). */
+    private static final int BODY_BUDGET = 24 << 20;
 
     private final Handler handler;
     private final int maxBody;
@@ -113,6 +117,7 @@ final class LanServer {
         return t;
     });
     private final Semaphore slots = new Semaphore(MAX_CONNECTIONS);
+    private final Semaphore bodyBudget = new Semaphore(BODY_BUDGET);
     private ServerSocket server;
 
     LanServer(Handler handler, int maxBody) {
@@ -151,6 +156,12 @@ final class LanServer {
                 if (server.isClosed()) return;
                 continue;
             }
+            // Only devices on a home/office network or a VPN like Tailscale: the server listens on every interface,
+            // which on mobile data can include a public IPv6 address anyone on the internet could reach.
+            if (!Net.isPrivate(s.getInetAddress())) {
+                closeQuietly(s);
+                continue;
+            }
             if (!slots.tryAcquire()) {
                 closeQuietly(s);
                 continue;
@@ -158,6 +169,9 @@ final class LanServer {
             pool.execute(() -> {
                 try {
                     serve(s);
+                } catch (Throwable t) {
+                    // Nothing a client sends may take the app down (an uncaught Error here would end the process).
+                    Log.warn("LAN request failed: " + t);
                 } finally {
                     slots.release();
                     closeQuietly(s);
@@ -167,10 +181,12 @@ final class LanServer {
     }
 
     private void serve(Socket s) {
+        int permits = 0;
         try {
             s.setSoTimeout(15_000);
+            long deadline = System.currentTimeMillis() + REQUEST_DEADLINE_MS;
             InputStream in = s.getInputStream();
-            String head = readHead(in);
+            String head = readHead(in, deadline);
             if (head == null) return;
             String[] lines = head.split("\r\n");
             String[] first = lines[0].split(" ");
@@ -199,7 +215,13 @@ final class LanServer {
                         .send(413, "application/json", "{\"error\":\"Request too large\"}".getBytes(StandardCharsets.UTF_8));
                 return;
             }
-            byte[] body = readN(in, length);
+            if (!bodyBudget.tryAcquire(length)) {
+                new Exchange(method, "/", null, headers, new byte[0], s.getInetAddress(), out)
+                        .send(503, "application/json", "{\"error\":\"Busy; try again in a moment.\"}".getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            permits = length;
+            byte[] body = readN(in, length, deadline);
             int q = target.indexOf('?');
             String path = q < 0 ? target : target.substring(0, q);
             String query = q < 0 ? null : target.substring(q + 1);
@@ -219,13 +241,20 @@ final class LanServer {
             Log.debug("LAN client too slow");
         } catch (IOException e) {
             Log.debug("LAN client went away: " + e.getMessage());
+        } finally {
+            bodyBudget.release(permits);
         }
     }
 
-    private static String readHead(InputStream in) throws IOException {
+    private static void checkDeadline(long deadline) throws SocketTimeoutException {
+        if (System.currentTimeMillis() > deadline) throw new SocketTimeoutException("request took too long");
+    }
+
+    private static String readHead(InputStream in, long deadline) throws IOException {
         ByteArrayOutputStream buf = new ByteArrayOutputStream();
         int matched = 0;
         while (buf.size() < MAX_HEADER) {
+            if ((buf.size() & 63) == 0) checkDeadline(deadline);
             int b = in.read();
             if (b < 0) return null;
             buf.write(b);
@@ -235,11 +264,12 @@ final class LanServer {
         return null;
     }
 
-    private static byte[] readN(InputStream in, int n) throws IOException {
-        byte[] out = new byte[n];
+    private static byte[] readN(InputStream in, int n, long deadline) throws IOException {
+        byte[] out = new byte[n]; // (n is within the body budget taken for it)
         int off = 0;
         while (off < n) {
-            int r = in.read(out, off, n - off);
+            checkDeadline(deadline);
+            int r = in.read(out, off, Math.min(n - off, 64 << 10));
             if (r < 0) throw new IOException("body cut short");
             off += r;
         }

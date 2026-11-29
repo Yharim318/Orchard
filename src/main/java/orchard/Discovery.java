@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.BiPredicate;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
@@ -39,6 +40,12 @@ final class Discovery {
     /** A peer's current address is kept over a worse-ranked one while it was heard from this recently. */
     private static final long PREFER_MS = 7_000;
     private static final long TARGET_REFRESH_MS = 20_000;
+    /**
+     * Anything on the network can send heartbeats, under any id: these bound what it can make us keep. A flood of
+     * made-up ids then only hides newcomers until it stops (expiry is 10 s), never a computer already known.
+     */
+    private static final int MAX_IDS = 256;
+    private static final int MAX_ADDRESSES_PER_ID = 8;
 
     record Peer(String id, String name, String url, long lastSeen) {}
 
@@ -47,7 +54,15 @@ final class Discovery {
     private final int httpPort;
     private final List<String> manualPeers;
     private final Runnable onChange;
+    /**
+     * Every address each id was heard at lately. A heartbeat proves nothing (anyone can claim a linked computer's id),
+     * so a new address never replaces a known one: all are kept, and {@link #peers} picks the one to use, preferring
+     * an address that proved it is that computer ({@link PeerTrust}).
+     */
+    private final Map<String, Map<String, Peer>> heard = new ConcurrentHashMap<>();
+    /** The address in use for each id (what {@link #peers} returns). */
     private final Map<String, Peer> peers = new ConcurrentHashMap<>();
+    private volatile BiPredicate<String, String> proven = (id, url) -> false;
     private volatile List<InetAddress> unicastTargets = List.of();
     private long targetsRefreshedAt;
     private boolean tailscaleWarned;
@@ -117,6 +132,23 @@ final class Discovery {
         return null;
     }
 
+    /** Every (id, address) heard lately, for {@link PeerTrust} to challenge. */
+    List<PeerTrust.Candidate> candidates() {
+        List<PeerTrust.Candidate> out = new ArrayList<>();
+        heard.forEach((id, byUrl) -> byUrl.keySet().forEach(url -> out.add(new PeerTrust.Candidate(id, url))));
+        return out;
+    }
+
+    /** Which addresses are proven (preferred over any other address heard for the same id). */
+    void setProven(BiPredicate<String, String> p) {
+        proven = p;
+    }
+
+    /** Picks the addresses again (call when what is proven changed). */
+    void refresh() {
+        if (choose()) onChange.run();
+    }
+
     private byte[] packet() {
         return Json.write(Json.obj("app", "orchard", "id", selfId, "name", selfName, "port", httpPort))
                 .getBytes(StandardCharsets.UTF_8);
@@ -147,7 +179,51 @@ final class Discovery {
 
     private void expire() {
         long now = System.currentTimeMillis();
-        if (peers.values().removeIf(p -> now - p.lastSeen() > EXPIRY_MS)) onChange.run();
+        boolean changed;
+        synchronized (this) {
+            for (Map<String, Peer> byUrl : heard.values()) byUrl.values().removeIf(p -> now - p.lastSeen() > EXPIRY_MS);
+            heard.values().removeIf(Map::isEmpty);
+            changed = choose();
+        }
+        if (changed) onChange.run();
+    }
+
+    /**
+     * Picks one address per id: a proven one first, then a direct LAN address over Tailscale over anything else; on a
+     * tie the one in use keeps its place while it's heard (no flip-flopping), else the most recently heard.
+     * Returns true if anything changed.
+     */
+    private synchronized boolean choose() {
+        long now = System.currentTimeMillis();
+        boolean changed = peers.keySet().retainAll(heard.keySet());
+        for (Map.Entry<String, Map<String, Peer>> e : heard.entrySet()) {
+            Peer current = peers.get(e.getKey());
+            Peer best = null;
+            for (Peer p : e.getValue().values()) {
+                if (best == null || better(p, best, current, now)) best = p;
+            }
+            if (best == null) {
+                changed |= peers.remove(e.getKey()) != null;
+                continue;
+            }
+            peers.put(e.getKey(), best);
+            if (current == null || !current.url().equals(best.url()) || !current.name().equals(best.name())) {
+                changed = true;
+                Log.info("Found speaker: " + best.name() + " at " + best.url());
+            }
+        }
+        return changed;
+    }
+
+    private boolean better(Peer a, Peer b, Peer current, long now) {
+        boolean pa = proven.test(a.id(), a.url()), pb = proven.test(b.id(), b.url());
+        if (pa != pb) return pa;
+        int ra = rank(a.url()), rb = rank(b.url());
+        if (ra != rb) return ra < rb;
+        boolean ca = current != null && current.url().equals(a.url()) && now - a.lastSeen() < PREFER_MS;
+        boolean cb = current != null && current.url().equals(b.url()) && now - b.lastSeen() < PREFER_MS;
+        if (ca != cb) return ca;
+        return a.lastSeen() > b.lastSeen();
     }
 
     /** Lower is better: a direct LAN address beats Tailscale, which beats anything else. */
@@ -188,21 +264,22 @@ final class Discovery {
                 if (rawName != null && rawName.length() > 60) rawName = rawName.substring(0, 60);
                 String name = rawName == null || rawName.isBlank() ? from.getHostAddress() : rawName;
                 long now = System.currentTimeMillis();
-                Peer prev = peers.get(id);
-                // A computer on the same Wi-Fi *and* Tailscale is heard on both addresses: stick with the
-                // better one while it keeps answering, instead of flip-flopping between them.
-                if (prev != null && !prev.url().equals(url) && now - prev.lastSeen() < PREFER_MS
-                        && rank(prev.url()) <= rank(from)) {
-                    continue;
-                }
-                peers.put(id, new Peer(id, name, url, now));
-                if (prev == null || !prev.url().equals(url) || !prev.name().equals(name)) {
-                    Log.info("Found speaker: " + name + " at " + url);
-                    onChange.run();
-                    if (prev == null) {
-                        announce(); // let the newcomer see us right away
-                        sendTo(from, packet()); // ...even if it only knows us from its own target list
+                boolean isNew;
+                synchronized (this) {
+                    Map<String, Peer> byUrl = heard.get(id);
+                    if (byUrl == null) {
+                        if (heard.size() >= MAX_IDS || !Access.validDeviceId(id)) continue;
+                        byUrl = new ConcurrentHashMap<>();
+                        heard.put(id, byUrl);
                     }
+                    isNew = !byUrl.containsKey(url);
+                    if (isNew && byUrl.size() >= MAX_ADDRESSES_PER_ID) continue;
+                    byUrl.put(url, new Peer(id, name, url, now));
+                }
+                if (choose()) onChange.run();
+                if (isNew) {
+                    announce(); // let the newcomer see us right away
+                    sendTo(from, packet()); // ...even if it only knows us from its own target list
                 }
             } catch (IOException e) {
                 if (socket.isClosed()) return;

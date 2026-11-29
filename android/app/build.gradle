@@ -5,8 +5,8 @@ plugins {
 }
 
 // The Android app runs the same UI (web/), bridge script (engine/) and some Java (Json, ArtworkStore) as the
-// desktop app. They are copied from ../../src/main at build time, so the two can never drift apart. Access.java
-// must be the very same file: the phone and your computers check each other's keys with it.
+// desktop app. They are copied from ../../src/main at build time, so the two can never drift apart. Access.java and
+// PeerTrust.java must be the very same files: the phone and your computers check each other's signatures with them.
 abstract class SharedFiles extends DefaultTask {
     @InputDirectory @PathSensitive(PathSensitivity.RELATIVE)
     abstract DirectoryProperty getBase()
@@ -35,7 +35,7 @@ abstract class SharedFiles extends DefaultTask {
 def desktop = file('../../src/main')
 def sharedJava = tasks.register('sharedJava', SharedFiles) {
     base = new File(desktop, 'java')
-    includes = ['orchard/Json.java', 'orchard/ArtworkStore.java', 'orchard/Access.java']
+    includes = ['orchard/Json.java', 'orchard/ArtworkStore.java', 'orchard/Access.java', 'orchard/PeerTrust.java']
     outputDir = layout.buildDirectory.dir('generated/shared/java')
 }
 def sharedAssets = tasks.register('sharedAssets', SharedFiles) {

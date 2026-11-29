@@ -288,8 +288,13 @@ final class Updater {
         if (expected instanceof Number n && n.longValue() != size) {
             throw new IOException("the download is incomplete (" + size + " of " + n + " bytes)");
         }
-        String digest = Json.str(asset, "digest"); // "sha256:<hex>", given by GitHub for newer uploads
-        if (digest != null && digest.startsWith("sha256:")) {
+        // "sha256:<hex>", which GitHub gives for every upload since 2025. Required: without it, nothing but the size
+        // would tie the download to the release (a swapped file of the same size would be run).
+        String digest = Json.str(asset, "digest");
+        if (digest == null || !digest.matches("sha256:[0-9a-fA-F]{64}")) {
+            throw new IOException("the release has no SHA-256 checksum for " + ASSET + "; not installing it");
+        }
+        {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             try (InputStream in = Files.newInputStream(file)) {
                 byte[] buf = new byte[1 << 16];

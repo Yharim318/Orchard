@@ -73,6 +73,7 @@ final class Core {
     private final Engine engine;
     private final Access access;
     private final AccountLink link;
+    private final PeerTrust trust;
     private final HostLink hostLink;
     private final Updater updater;
     private final AudioRoute audioRoute;
@@ -104,11 +105,14 @@ final class Core {
         access = new Access(context.getFilesDir().toPath());
         link = new AccountLink(id, name, access, AccountLink.appleLibrary(this::engine), this::signedIn,
                 AccountLink.httpTransport());
+        trust = new PeerTrust(id, access, Core::postJson, worker);
+        hostLink = new HostLink(this, worker);
         access.onChange(() -> {
             hub.broadcast("speakers", speakers());
-            hub.broadcastLocal("pair-requests", access.pending());
+            Object pending = access.pending();
+            hub.broadcastLocal("pair-requests", pending);
+            hostLink.pushIfRemote("pair-requests", pending); // the page may be controlling another speaker
         });
-        hostLink = new HostLink(this, worker);
         updater = new Updater(context, worker, () -> Boolean.TRUE.equals(state().get("isPlaying")));
         String script = asset("android/engine-bridge.js").replace("/*ENGINE_JS*/", asset("engine/engine.js"));
         engine = new Engine(context, worker, script, this::onEngineState);
@@ -138,31 +142,49 @@ final class Core {
         }
         Discovery d = new Discovery(id, name, port, new java.io.File(context.getFilesDir(), "known-speakers.txt"),
                 () -> hub.broadcast("speakers", speakers()));
+        d.setProven(trust::trusted);
+        trust.onChange(d::refresh); // (discovery then tells every UI about the speakers)
         discovery = d;
         d.start();
         link.start(() -> {
             List<AccountLink.Peer> out = new ArrayList<>();
             for (Discovery.Peer p : d.peers()) out.add(new AccountLink.Peer(p.id(), p.name(), p.url()));
             return out;
-        }, this::stillLinked);
+        });
+        // Which address really is a linked computer: challenged before anything is sent there (see PeerTrust).
+        java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "peer-trust");
+            t.setDaemon(true);
+            return t;
+        }).scheduleWithFixedDelay(() -> {
+            try {
+                trust.tick(d.candidates());
+            } catch (RuntimeException e) {
+                Log.debug("Peer check failed: " + e);
+            }
+        }, 2, 3, java.util.concurrent.TimeUnit.SECONDS);
         updater.start();
     }
 
-    /** Whether a linked computer still accepts this phone's key (it forgets it when it signs out). */
-    private boolean stillLinked(AccountLink.Peer p) {
+    /** POSTs JSON for {@link PeerTrust}'s challenges; throws unless the answer is 200 with a JSON object. */
+    private static Map<String, Object> postJson(String url, Map<String, Object> body) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(p.url() + "/api/access").openConnection();
-            try {
-                c.setConnectTimeout(5000);
-                c.setReadTimeout(10_000);
-                authorize(c);
-                if (c.getResponseCode() != 200) return true; // can't tell: keep the link
-                return Json.bool(Json.parseObject(AccountLink.readAll(c.getInputStream())), "paired");
-            } finally {
-                c.disconnect();
+            c.setConnectTimeout(4000);
+            c.setReadTimeout(8000);
+            c.setInstanceFollowRedirects(false);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json");
+            try (OutputStream out = c.getOutputStream()) {
+                out.write(Json.write(body).getBytes(StandardCharsets.UTF_8));
             }
-        } catch (Exception e) {
-            return true;
+            if (c.getResponseCode() != 200) throw new IOException("HTTP " + c.getResponseCode());
+            String text = AccountLink.readAll(c.getInputStream());
+            if (text.length() > 100_000) throw new IOException("answer too large");
+            return Json.parseObject(text);
+        } finally {
+            c.disconnect();
         }
     }
 
@@ -260,6 +282,11 @@ final class Core {
         return Json.obj("id", id, "name", name, "url", null, "self", true);
     }
 
+    /** /api/info for anyone who isn't paired: just enough to find this speaker and ask for access. */
+    Map<String, Object> publicInfo() {
+        return Json.obj("id", id, "name", name, "version", version(), "port", port, "platform", "android");
+    }
+
     /** Like the desktop's /api/info, with the addresses other devices can use to reach this phone. */
     Map<String, Object> info() {
         List<String> urls = new ArrayList<>();
@@ -289,11 +316,12 @@ final class Core {
         return out;
     }
 
+    /** Linked computers whose address proved it is that computer ({@link PeerTrust}): only these are used. */
     List<Discovery.Peer> linkedPeers() {
         List<Discovery.Peer> out = new ArrayList<>();
         Discovery d = discovery;
         if (d == null) return out;
-        for (Discovery.Peer p : d.peers()) if (access.isLinked(p.id())) out.add(p);
+        for (Discovery.Peer p : d.peers()) if (access.isLinked(p.id()) && trust.trusted(p.id(), p.url())) out.add(p);
         return out;
     }
 
@@ -301,14 +329,19 @@ final class Core {
         Discovery d = discovery;
         if (d == null || url == null) return null;
         Discovery.Peer p = d.peerByUrl(url);
-        return p != null && access.isLinked(p.id()) ? p : null;
+        return p != null && access.isLinked(p.id()) && trust.trusted(p.id(), p.url()) ? p : null;
     }
 
-    /** Adds this phone's key to a request to another Orchard (it's a "computer" to them: pc:&lt;id&gt;). */
-    void authorize(HttpURLConnection c) {
+    /**
+     * Signs a request to another Orchard as this phone (a "computer" to them: pc:&lt;id&gt;). The key itself is
+     * never sent (see {@link Access}). {@code body}: exactly the bytes that will be sent (null for none).
+     */
+    void authorize(HttpURLConnection c, String method, byte[] body) {
         String device = "pc:" + id;
+        URL u = c.getURL();
+        String target = Access.target(u.getPath(), u.getQuery());
         c.setRequestProperty(Access.DEVICE_HEADER, device);
-        c.setRequestProperty(Access.KEY_HEADER, access.keyFor(device));
+        c.setRequestProperty(Access.AUTH_HEADER, access.authorization(device, method, target, body));
     }
 
     // ------------------------------------------------------------------ changes
@@ -370,7 +403,7 @@ final class Core {
                         c.setRequestMethod("POST");
                         c.setDoOutput(true);
                         c.setRequestProperty("Content-Type", "application/json");
-                        authorize(c);
+                        authorize(c, "POST", body);
                         try (OutputStream out = c.getOutputStream()) {
                             out.write(body);
                         }
