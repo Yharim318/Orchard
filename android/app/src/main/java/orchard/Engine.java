@@ -35,6 +35,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
@@ -83,6 +84,9 @@ final class Engine {
     private final Map<String, Object> state = new LinkedHashMap<>();
     private final Map<Long, CompletableFuture<Object>> calls = new ConcurrentHashMap<>();
     private final AtomicLong callIds = new AtomicLong();
+    /** Orchard's volume is the phone's media volume (Apple's player kept at 100%); null on fixed-volume devices. */
+    private final SystemVolume systemVolume;
+    private final AtomicBoolean pinningPageVolume = new AtomicBoolean();
 
     // main thread only
     private WebView view;
@@ -104,6 +108,8 @@ final class Engine {
         state.put("ready", false);
         state.put("authorized", false);
         state.put("message", "Starting Apple Music…");
+        systemVolume = SystemVolume.create(appContext, main, v -> worker.execute(() -> mergeState(Json.obj())));
+        if (systemVolume != null) state.put("volume", systemVolume.get());
     }
 
     /** True if this WebView can run the engine (it needs message channels and document-start scripts). */
@@ -357,6 +363,12 @@ final class Engine {
 
     /** Runs a player command (play, pause, seek…) and returns the resulting state. */
     Map<String, Object> command(Map<String, Object> cmd) {
+        if (systemVolume != null && "volume".equals(Json.str(cmd, "type"))) {
+            if (!(cmd.get("value") instanceof Number n)) throw new EngineException(400, "volume needs a value");
+            systemVolume.set(n.doubleValue());
+            mergeState(Json.obj());
+            return snapshot();
+        }
         requireReady();
         Map<String, Object> s = Json.map(invoke("cmd", cmd));
         if (s != null) mergeState(s);
@@ -436,6 +448,7 @@ final class Engine {
                         loadErrors = 0;
                     });
                 }
+                if (systemVolume != null && s.get("volume") instanceof Number v && v.doubleValue() != 1) pinPageVolume();
                 mergeState(s);
                 if (Boolean.TRUE.equals(s.get("authorized")) && !wasAuthorized) {
                     Log.info("Signed in to Apple Music.");
@@ -457,6 +470,23 @@ final class Engine {
     }
 
     // ------------------------------------------------------------------ helpers
+
+    /**
+     * Apple's player is kept at 100%: the phone's volume is Orchard's volume. Apple's page remembers its own volume
+     * (from before this, or set on Apple's page during sign-in), so it's put back whenever it reports otherwise.
+     */
+    private void pinPageVolume() {
+        if (!pinningPageVolume.compareAndSet(false, true)) return;
+        worker.execute(() -> {
+            try {
+                invoke("cmd", Json.obj("type", "volume", "value", 1));
+            } catch (RuntimeException e) {
+                Log.debug("Could not set Apple's player to full volume: " + e.getMessage());
+            } finally {
+                pinningPageVolume.set(false);
+            }
+        });
+    }
 
     private void requireReady() {
         if (!isReady()) throw new EngineException(503, "Apple Music is still loading");
@@ -513,6 +543,7 @@ final class Engine {
         Map<String, Object> copy;
         synchronized (this) {
             state.putAll(partial);
+            if (systemVolume != null) state.put("volume", systemVolume.get()); // not Apple's, which stays at 100%
             if (Boolean.TRUE.equals(partial.get("ready"))) state.remove("message");
             copy = new LinkedHashMap<>(state);
         }

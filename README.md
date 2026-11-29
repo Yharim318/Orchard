@@ -1,3 +1,6 @@
+***DISCLAIMER***
+This app is 100% coded using Claude Code as my personal test of agentic coding. The only thing not written by AI in this repository are the prompts I used to create it and this very message you are reading. If you don't like that, you have no oligation of looking any further! If you're okay with it, I would love for you to try this app! I've had a great time making it and actually use it daily instead of the standard Apple Music client. If you encounter any issues that I somehow haven't come across in my usage of it, make an issue and I'll get to it as soon as I realize it's there. Enjoy!
+
 # Orchard
 
 A Spotify-style client for **Apple Music**, written in Java 21 and compiled to a native executable with

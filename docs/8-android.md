@@ -88,6 +88,7 @@ The Android classes are in package `orchard` too (so they can use those package-
 | `java/orchard/Discovery.java`, `Net.java`, `AccountLink.java` | Finding Orchards, the phone's addresses, the same-account proof. |
 | `java/orchard/Updater.java` | Updates from GitHub releases. |
 | `java/orchard/AudioRoute.java` | Where the phone's sound goes (speaker, Bluetooth, wired…), added to every state as `route` for the devices menu's "Sound on <phone>"; `showPicker()` opens Android's output switcher (`MediaRouter2.showSystemOutputSwitcher`, Android 14+). Android 13+ asks `getAudioDevicesForAttributes(media)`; older versions guess from the connected outputs. |
+| `java/orchard/SystemVolume.java` | Orchard's volume on a phone is the phone's media volume: `Engine` keeps Apple's player at 100% (`pinPageVolume`, also undoing a volume Apple's page remembered), a `volume` command sets the phone's media volume, and every state reports it, so the volume keys move the slider here and on paired computers. A slider value is reported back as set while the phone stays on the step it was rounded to (no jump under the finger). Fixed-volume devices keep Apple's volume. |
 | `java/orchard/ArtCache.java`, `PlaybackService.java`, `MainActivity.java` | Artwork cache, background playback, the screen. |
 | `assets/android/engine-bridge.js` | Runs before `engine.js` in Apple's page: the message channel, no-HLS, idle rendering, and the sound handling below. |
 | `assets/android/ui-bridge.js` | Runs before the UI: hands `/api` and `/__host` requests to Java, delivers pushed events, `__orchardBack`. |
@@ -119,6 +120,16 @@ behave differently. These deal with that, all in Apple's page on Android only:
   stray media (logged: `audio released while paused: …`), and `PlaybackService` gives up audio focus (also only after
   3 s, not in the pause inside a song change): multipoint Bluetooth headphones (connected to the phone and a
   computer) follow the device with an open audio stream, even a silent one. Contexts resume when music plays again.
+
+- **Pause and resume are faded too** (`pausing`/`resuming`): out over 100 ms before MusicKit pauses, so what's
+  still in the phone's buffer is silent (with the screen off phones play from a deeper buffer: a hard pause went
+  on for a moment and that moment came back on resume, with a crackle); on resume the Web Audio held while paused
+  is resumed *before* MusicKit plays (`wakeAudio`), then the sound fades in over 200 ms.
+- **Screen off = hidden page.** Chromium runs a hidden, silent page's timers at most once a second, so while
+  `document.hidden` the fades' short waits run on message-channel tasks instead (`soon`).
+- **Awake after a pause.** `PlaybackService` keeps its partial wake lock and a Wi-Fi lock (`WIFI_MODE_FULL_HIGH_PERF`,
+  no Wi-Fi power saving) while playing and for 10 minutes after a pause (`AWAKE_AFTER_PAUSE_MS`), so a remote's
+  play doesn't first have to wake a sleeping phone and its Wi-Fi.
 
 ### Smoothness
 

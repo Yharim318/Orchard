@@ -61,28 +61,50 @@
     };
   } catch (e) { /* keep the browser's */ }
 
-  let fadeTimer = 0;
+  // With the phone's screen off, Apple's page counts as hidden, and Chromium runs a hidden page's timers at most
+  // once a second while it's silent (a resume, say). A 10 ms timer then fires a second later, so fades would jump
+  // straight from silent to full. While hidden, short waits run on message-channel tasks instead, which aren't
+  // throttled (only for the few hundred ms a fade lasts).
+  const ticker = new MessageChannel();
+  let tickers = [];
+  ticker.port1.onmessage = () => {
+    const due = tickers;
+    tickers = [];
+    due.forEach((fn) => fn());
+  };
+  function soon(fn, ms) {
+    if (!document.hidden) { setTimeout(fn, ms); return; }
+    const until = performance.now() + ms;
+    const check = () => {
+      if (performance.now() >= until) fn();
+      else { tickers.push(check); ticker.port2.postMessage(0); }
+    };
+    check();
+  }
+
+  let fadeSeq = 0;
   let fadeDone = null;
   /** Moves the gate to `target` over `ms`. A newer fade takes over (the older one's promise resolves). */
   function fadeTo(target, ms) {
-    clearInterval(fadeTimer);
+    const seq = ++fadeSeq;
     if (fadeDone) fadeDone();
     const from = gate;
     const start = performance.now();
     return new Promise((resolve) => {
       fadeDone = resolve;
       const step = () => {
+        if (seq !== fadeSeq) return;
         const t = ms <= 0 ? 1 : Math.min(1, (performance.now() - start) / ms);
         gate = from + (target - from) * t * t * (3 - 2 * t); // smoothstep: no corners, no clicks
         mediaEls.forEach(applyGate);
         if (t >= 1) {
-          clearInterval(fadeTimer);
           fadeDone = null;
           resolve();
+        } else {
+          soon(step, 10);
         }
       };
       step();
-      if (gate !== target) fadeTimer = setInterval(step, 10);
     });
   }
 
@@ -200,6 +222,49 @@
         if (seq !== switchSeq) return; // a newer switch owns the gate
         if (!editGuard.active) fadeTo(1, SWITCH_FADE_IN_MS);
       });
+    }
+  }
+
+  // Pause and resume, faded like skips. A hard stop clicks, and with the screen off the phone plays from a deeper
+  // buffer: the music went on for a moment after a pause and that moment came back on resume, with a crackle.
+  // Fading out first makes what's still in the buffer silent; on resume the paused audio output is reopened
+  // before the music starts (not up to a second later by a throttled timer, a second stream opening mid-song)
+  // and the sound fades in.
+  const PAUSE_FADE_MS = 100;
+  const RESUME_FADE_MS = 200;
+  const isPlayingNow = () => { const m = mk(); return !!m && (m.isPlaying || !PAUSED_STATES.includes(m.playbackState)); };
+
+  async function pausing(run) {
+    if (!isPlayingNow()) return run();
+    const seq = ++switchSeq; // takes over from a switch's fade-in
+    await fadeTo(0, PAUSE_FADE_MS);
+    try {
+      return await run();
+    } finally {
+      // Paused: nothing plays, so the gate goes back up (once the element has surely stopped), ready for whatever
+      // starts the music next. A pause that didn't take (MusicKit still playing) fades its sound back in.
+      soon(() => {
+        if (seq === switchSeq && !editGuard.muted) fadeTo(1, isPlayingNow() ? RESUME_FADE_MS : 0);
+      }, 50);
+    }
+  }
+
+  async function resuming(run) {
+    if (isPlayingNow()) return run();
+    const seq = ++switchSeq;
+    const fade = !editGuard.muted; // an edit guard already holding the sound down keeps it
+    if (fade) fadeTo(0, 0);
+    await wakeAudio();
+    let ok = false;
+    try {
+      const value = await run();
+      ok = true;
+      return value;
+    } finally {
+      if (fade && seq === switchSeq) {
+        if (!ok) fadeTo(1, 0);
+        else soon(() => { if (seq === switchSeq && !editGuard.active) fadeTo(1, RESUME_FADE_MS); }, 30);
+      }
     }
   }
 
@@ -321,6 +386,21 @@
   }
   setInterval(watchIdle, 1000);
 
+  /** Before music starts again: resumes the Web Audio held while paused (waits for it, at most 300 ms). */
+  function wakeAudio() {
+    clearTimeout(idleTimer);
+    idleTimer = 0;
+    const waits = [];
+    contexts.forEach((c) => {
+      if (c.__orchardHeld && c.state === 'suspended') {
+        c.__orchardHeld = false;
+        waits.push(c.resume().catch(() => {}));
+      }
+    });
+    if (!waits.length) return Promise.resolve();
+    return Promise.race([Promise.all(waits), new Promise((r) => soon(r, 300))]);
+  }
+
   // ---------------------------------------------------------------- commands from Java
   // Returns true at once when the call started (the result follows as a message), or false when the bridge isn't
   // there yet (Apple's page is still loading), so Java can answer "still loading" quickly.
@@ -331,8 +411,11 @@
     const reply = (o) => post(JSON.stringify({ type: 'reply', id, ...o }));
     const type = fn === 'cmd' && list[0] && list[0].type;
     const run = () => api[fn](...list);
+    const m0 = mk();
+    const pause = type === 'pause' || (type === 'toggle' && !!m0 && m0.isPlaying); // engine.js's toggle test
+    const resume = type === 'play' || (type === 'toggle' && !pause);
     Promise.resolve()
-      .then(() => (SWITCHES.has(type) ? switching(run) : run()))
+      .then(() => (SWITCHES.has(type) ? switching(run) : pause ? pausing(run) : resume ? resuming(run) : run()))
       .then((value) => {
         if (EDITS.has(type)) { editGuard.pending = true; editGuard.active = false; }
         reply({ ok: true, value: value === undefined ? null : value });

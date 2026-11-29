@@ -17,6 +17,7 @@ import android.graphics.BitmapFactory;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -81,6 +82,7 @@ public final class PlaybackService extends Service {
     private AudioManager audio;
     private AudioFocusRequest focusRequest;
     private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
     private boolean foreground;
     private boolean noisyRegistered;
 
@@ -102,6 +104,19 @@ public final class PlaybackService extends Service {
         if (!playing && !resumeOnFocus) abandonFocus();
     };
     private static final long RELEASE_FOCUS_MS = 3000;
+    /**
+     * The CPU and Wi-Fi stay awake this long after a pause, so a play from a paired computer (or the headphones)
+     * is heard at once even with the screen off. Without it the phone went to sleep and Wi-Fi into power saving
+     * the moment the music paused, and a resume first had to wake both (a noticeable lag).
+     */
+    private static final long AWAKE_AFTER_PAUSE_MS = 10 * 60_000L;
+    private boolean locksReleaseScheduled;
+    private final Runnable releaseLocks = () -> {
+        locksReleaseScheduled = false;
+        if (playing) return;
+        if (wakeLock.isHeld()) wakeLock.release();
+        if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+    };
 
     private final BroadcastReceiver noisy = new BroadcastReceiver() {
         @Override
@@ -123,6 +138,13 @@ public final class PlaybackService extends Service {
         PowerManager pm = getSystemService(PowerManager.class);
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Orchard:playback");
         wakeLock.setReferenceCounted(false);
+        WifiManager wifi = getApplicationContext().getSystemService(WifiManager.class);
+        if (wifi != null) {
+            // Keeps Wi-Fi out of power saving (which delays every incoming packet with the screen off), like other
+            // music apps that stream: Apple's audio and the remote's commands both arrive over it.
+            wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "Orchard:playback");
+            wifiLock.setReferenceCounted(false);
+        }
 
         NotificationChannel ch = new NotificationChannel(CHANNEL, getString(R.string.channel_playback), NotificationManager.IMPORTANCE_LOW);
         ch.setDescription(getString(R.string.channel_playback_desc));
@@ -201,6 +223,9 @@ public final class PlaybackService extends Service {
         MAIN.removeCallbacks(idleStop);
         MAIN.removeCallbacks(releaseFocus);
         setPlayingResources(false);
+        MAIN.removeCallbacks(releaseLocks);
+        playing = false;
+        releaseLocks.run();
         abandonFocus();
         session.setActive(false);
         session.release();
@@ -402,14 +427,20 @@ public final class PlaybackService extends Service {
 
     private void setPlayingResources(boolean on) {
         if (on) {
-            if (!wakeLock.isHeld()) wakeLock.acquire(); // released when playback stops
+            MAIN.removeCallbacks(releaseLocks);
+            locksReleaseScheduled = false;
+            if (!wakeLock.isHeld()) wakeLock.acquire(); // released a while after playback stops
+            if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire();
             if (!noisyRegistered) {
                 ContextCompat.registerReceiver(this, noisy, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
                         ContextCompat.RECEIVER_NOT_EXPORTED);
                 noisyRegistered = true;
             }
         } else {
-            if (wakeLock.isHeld()) wakeLock.release();
+            if (!locksReleaseScheduled && (wakeLock.isHeld() || (wifiLock != null && wifiLock.isHeld()))) {
+                locksReleaseScheduled = true;
+                MAIN.postDelayed(releaseLocks, AWAKE_AFTER_PAUSE_MS);
+            }
             if (noisyRegistered) {
                 unregisterReceiver(noisy);
                 noisyRegistered = false;
