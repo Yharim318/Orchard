@@ -420,6 +420,7 @@ final class WebServer {
         } catch (RuntimeException e) {
             Log.warn("Transferred playback but could not pause here: " + e.getMessage());
         }
+        app.hostLink().playbackLeft(peer); // the app's page follows the music, as a remote
         return Response.json(200, Json.obj("ok", true, "speaker", Json.obj("id", peer.id(), "name", peer.name(), "url", peer.url())));
     }
 

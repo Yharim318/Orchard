@@ -87,6 +87,16 @@ final class HostLink {
         if (current != null && remote) current.send("playing-here", "{}");
     }
 
+    /**
+     * This speaker just handed its playback to {@code to} ({@code /api/transfer} here, whoever asked for it). If the
+     * page is controlling this speaker, it switches to remote-controlling {@code to}, where the music now is.
+     */
+    synchronized void playbackLeft(Discovery.Peer to) {
+        if (current != null && !remote && to != null) {
+            current.send("playing-elsewhere", Json.write(Json.obj("id", to.id(), "name", to.name(), "url", to.url())));
+        }
+    }
+
     String peerBase(String requested) {
         if (requested == null || requested.trim().isEmpty()) return null;
         Discovery.Peer p = app.linkedPeer(requested.replaceAll("/+$", ""));

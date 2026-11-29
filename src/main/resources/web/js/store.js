@@ -585,6 +585,17 @@ const handlers = {
     toast(`Now playing on ${S.info?.name || 'this device'}`);
     useSpeaker('');
   },
+  // The other way round: this device's music was taken by another speaker (HostLink.playbackLeft). This page
+  // was controlling this device, so it follows the music and remote-controls that speaker instead.
+  // Not while our own selectSpeaker is moving it; that switches when it's done.
+  'playing-elsewhere': (d) => {
+    if (S.speakerBase || switching || !d || typeof d !== 'object') return;
+    const sp = S.speakers.find((x) => x.id === d.id) || S.speakers.find((x) => x.url && x.url === d.url);
+    if (!sp || !sp.base) return;
+    autoConnect.cancel();
+    toast(`Music moved to ${sp.name}. You can control it from here.`);
+    useSpeaker(sp.base, sp);
+  },
 };
 
 /** Opens/closes the log window of the Orchard computer (app window only). Resolves to 'shown' / 'hidden' / 'unavailable'. */

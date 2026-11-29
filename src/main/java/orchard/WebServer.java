@@ -434,6 +434,7 @@ final class WebServer {
         } catch (RuntimeException e) {
             Log.warn("Transferred playback but could not pause locally: " + e.getMessage());
         }
+        app.engine().hostLink().playbackLeft(peer); // the window here follows the music, as a remote
         sendJson(ex, 200, Json.obj("ok", true, "speaker", Json.obj("id", peer.id(), "name", peer.name(), "url", peer.url())));
     }
 

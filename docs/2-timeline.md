@@ -373,6 +373,10 @@ Player-bar buttons work the same way (`player.js control` → `cmd({type:'next'}
    playback from A to B, B's `/api/cmd` receives the `load` and calls **`HostLink.playbackArrived`**. That pushes
    `playing-here` to B's page, which switches to B itself (`useSpeaker('')`, toast "Now playing on B"). It's
    skipped while B's page is the one moving the music (`selectSpeaker` switches when the transfer returns).
+   And A's own page follows too: after a transfer, `WebServer.transfer` on A calls **`HostLink.playbackLeft(B)`**,
+   which pushes `playing-elsewhere {id, name, url}` to A's app window / Android page if it was controlling A. The page
+   then remote-controls B (`useSpeaker(B)`, toast "Music moved to B…"), so whoever had the music can still control it.
+   Skipped while A's page is the one moving it, or if it was already controlling another speaker.
 7. **Connecting on opening** (Settings → Devices, `localStorage['orchard.autoConnect']`, off by default): for 45 s
    after `store.init`, and whenever the speaker list changes in that time, `autoConnect.check` asks every speaker's
    `/api/state`. Exactly one playing, and it isn't this device → `useSpeaker` to it (no transfer; toast "Connected

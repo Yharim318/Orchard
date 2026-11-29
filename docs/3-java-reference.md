@@ -142,6 +142,7 @@ connections to this computer, so HostLink provides its transport.
 | `setPusher(Consumer<String>)` | Set by `Engine.startEmbedded`: evaluate a JS string in the app window over CDP. |
 | `handle(path, body)` | Requests to `/orchard/__host/...` (answered directly by `Engine.answerOrchardRequest`): `connect` = create a new `HostClient` (dropping the old one) and attach it; `speaker` = re-attach to another speaker; `console` = `ConsoleWindow.toggle()` (Ctrl+Shift+T, log window). |
 | `attach(speaker)` | If `speaker` is a known peer → `startRelay`; otherwise register with the local `Hub`. |
+| `playbackLeft(peer)` | Called by `WebServer.transfer` after handing playback away: if the window controls this computer, pushes `playing-elsewhere` so it remote-controls the speaker the music went to. |
 | `playbackArrived()` | Called by `POST /api/cmd` on a `load` (another speaker's transfer): if the window controls another speaker, pushes `playing-here` so it follows the music here. |
 | `startRelay(base, client)` | Opens the peer's `/api/events` SSE with `java.net.http` and forwards each event to the page. On failure sends `relay-lost`. |
 | `pageGone()` | Called on every app-window navigation: drop the client and any relay. |

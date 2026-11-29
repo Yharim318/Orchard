@@ -46,7 +46,21 @@ def sharedAssets = tasks.register('sharedAssets', SharedFiles) {
 
 // Same version as the desktop app (Orchard.VERSION); versionCode 0.1.2 -> 102, 1.2.3 -> 10203.
 def desktopVersion = (new File(desktop, 'java/orchard/Orchard.java').text =~ /static final String VERSION = "([^"]+)"/)[0][1]
-def versionParts = (desktopVersion.tokenize('.') + ['0', '0', '0']).take(3).collect { it.replaceAll(/\D.*/, '') as int }
+// A dev build takes the newest release tag's version instead: Orchard.java only gets the real version in the
+// release workflow, and Android refuses to install an APK with a lower versionCode over the installed one
+// (so a 0.1.0 dev build couldn't replace a release, and uninstalling would lose the Apple Music sign-in).
+// An equal versionCode is allowed either way: the dev build installs over that release, and it back over the dev build.
+def isRelease = project.findProperty('orchardRelease') == 'true'
+def appVersion = desktopVersion
+if (!isRelease) {
+    def tags = providers.exec {
+        commandLine 'git', '-C', desktop.absolutePath, 'tag', '--list', 'v[0-9]*', '--sort=-v:refname'
+        ignoreExitValue = true
+    }.standardOutput.asText.getOrElse('')
+    def latest = tags.readLines().collect { it.trim() }.find { it ==~ /v\d+(\.\d+)*/ }
+    if (latest) appVersion = latest.substring(1)
+}
+def versionParts = (appVersion.tokenize('.') + ['0', '0', '0']).take(3).collect { it.replaceAll(/\D.*/, '') as int }
 
 // Signing: an Android update only installs over the old app (keeping its data, including the Apple Music
 // sign-in) when both are signed with the same key. android/build.sh creates the key once, outside the repo.
@@ -63,9 +77,9 @@ android {
         minSdk 26
         targetSdk 35
         versionCode versionParts[0] * 10000 + versionParts[1] * 100 + versionParts[2]
-        versionName desktopVersion
+        versionName isRelease ? appVersion : appVersion + '-dev'
         // True only in the release workflow's build (-PorchardRelease=true): that one updates itself from GitHub.
-        buildConfigField 'boolean', 'RELEASE_BUILD', (project.findProperty('orchardRelease') == 'true').toString()
+        buildConfigField 'boolean', 'RELEASE_BUILD', isRelease.toString()
     }
 
     signingConfigs {
