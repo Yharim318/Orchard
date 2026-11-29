@@ -113,7 +113,15 @@ final class ConsoleWindow {
         Path powershell = Path.of(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
         if (!Files.isRegularFile(conhost) || !Files.isRegularFile(powershell)) return null;
         String path = "'" + file.toAbsolutePath().toString().replace("'", "''") + "'";
-        String script = "$Host.UI.RawUI.WindowTitle = 'Orchard log'\n"
+        // Started by Orchard in the background, the window can open behind the Orchard window (Windows doesn't let
+        // background programs take the foreground): restore it and ask for the front, best effort.
+        String front = "try { Add-Type -Namespace Orchard -Name Win -MemberDefinition '"
+                + "[DllImport(\"kernel32.dll\")] public static extern IntPtr GetConsoleWindow(); "
+                + "[DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr h, int c); "
+                + "[DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr h);'; "
+                + "$w = [Orchard.Win]::GetConsoleWindow(); [void][Orchard.Win]::ShowWindow($w, 9); "
+                + "[void][Orchard.Win]::SetForegroundWindow($w) } catch {}\n";
+        String script = "$Host.UI.RawUI.WindowTitle = 'Orchard log'\n" + front
                 + "try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}\n"
                 + (stay
                         ? "Get-Content -LiteralPath " + path + " -Encoding UTF8\n"

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Orchard</string>
+    <string name="channel_playback">Playback</string>
+    <string name="channel_playback_desc">What\'s playing, with play, pause and skip controls</string>
+    <string name="apple_page_note">Apple Music · Sign in here. Orchard hides this page again once you\'re signed in.</string>
+    <string name="back">Back</string>
+    <string name="close">Close</string>
+    <string name="play">Play</string>
+    <string name="pause">Pause</string>
+    <string name="next">Next</string>
+    <string name="previous">Previous</string>
+    <string name="webview_too_old">Orchard needs a newer Android System WebView. Update \"Android System WebView\" (or Chrome) from the Play Store, then open Orchard again.</string>
+</resources>

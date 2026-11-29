@@ -42,6 +42,7 @@ final class HostLink {
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private volatile Consumer<String> pusher;
     private HostClient current;
+    private boolean remote; // the window controls another speaker (its events are relayed)
     private Stream<String> relay;
 
     HostLink(Orchard app) {
@@ -71,7 +72,9 @@ final class HostLink {
                 }
             }
             case "/__host/console" -> {
-                return Json.obj("ok", true, "console", ConsoleWindow.toggle());
+                String result = ConsoleWindow.toggle();
+                Log.info("Log window " + result + " (shortcut in the Orchard window)");
+                return Json.obj("ok", true, "console", result);
             }
             default -> throw new WebServer.HttpError(404, "Not found");
         }
@@ -83,6 +86,14 @@ final class HostLink {
         disconnect();
     }
 
+    /**
+     * Another speaker just handed its playback to this computer ({@code /api/transfer} there). If the window is
+     * controlling some other speaker, it switches to this computer, where the music now is.
+     */
+    synchronized void playbackArrived() {
+        if (current != null && remote) current.send("playing-here", "{}");
+    }
+
     /** Maps a speaker address the app window asked for to a known speaker, or null. */
     String peerBase(String requested) {
         if (requested == null || requested.isBlank()) return null;
@@ -92,6 +103,7 @@ final class HostLink {
 
     private void disconnect() {
         stopRelay();
+        remote = false;
         if (current != null) {
             current.closed = true;
             app.hub().unregister(current);
@@ -102,6 +114,7 @@ final class HostLink {
     /** Connects the current client to the requested speaker, or to this computer if that speaker isn't known. True = remote. */
     private boolean attach(String speaker) {
         String base = peerBase(speaker);
+        remote = base != null;
         if (base == null) {
             app.hub().register(current);
             return false;

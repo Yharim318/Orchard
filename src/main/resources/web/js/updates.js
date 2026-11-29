@@ -45,7 +45,7 @@ export function describe(s) {
   const parts = [`Version ${s.current}.`];
   if (s.blocked) parts.push('Turned off for this run (--no-update or ORCHARD_NO_UPDATE).');
   else if (s.dev && !['checking', 'downloading', 'ready', 'error'].includes(s.status)) {
-    parts.push('This is a development build (made with build.cmd), so it doesn’t update itself; release builds from GitHub do. “Check now” replaces it with the latest release.');
+    parts.push('This is a development build (built on your computer), so it doesn’t update itself; release builds from GitHub do. “Check now” replaces it with the latest release.');
   }
   else if (s.status === 'off') parts.push('Automatic updates are off. “Check now” still looks for a new version.');
   else if (s.message) parts.push(s.message);

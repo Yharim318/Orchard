@@ -112,8 +112,11 @@ function update() {
   const fullSong = beginSongChange(s);
   live('.np-title').forEach((n) => { n.innerHTML = title; });
   live('.np-artist').forEach((n) => { n.innerHTML = artistName; });
+  // Phones: with nothing playing, the mini player stays as a slim "Not playing" bar, so the Devices button (and
+  // which speaker this controls) is always there.
+  if (!item) document.querySelectorAll('.mini .np-title').forEach((n) => { n.textContent = 'Not playing'; });
   document.querySelectorAll('.mini-sub').forEach((n) => {
-    n.innerHTML = S.speaker && !isLocalOnly() ? `${icon('speaker')} ${esc(S.speaker.name)}` : esc(item ? item.artist : '');
+    n.innerHTML = S.speaker && (!isLocalOnly() || !item) ? `${icon('speaker')} ${esc(S.speaker.name)}` : esc(item ? item.artist : '');
   });
   const src = item ? art(item.artwork, 120) : '';
   document.querySelectorAll('.np-art').forEach((n) => {
@@ -298,7 +301,7 @@ function tick() {
   const frac = dur ? Math.min(1, pos / dur) : 0;
   if (!seeking) {
     const value = String(Math.round(frac * 1000));
-    const p = `${(frac * 100).toFixed(3)}%`;
+    const p = `${(Math.round(frac * 2000) / 20).toFixed(2)}%`; // 0.05% steps: no restyle on frames where nothing moves
     document.querySelectorAll('.seek').forEach((r) => {
       if (r.value !== value) r.value = value;
       if (r.style.getPropertyValue('--p') !== p) r.style.setProperty('--p', p);
@@ -455,10 +458,11 @@ function bindControls() {
   document.addEventListener('fullscreenchange', () => {
     document.body.classList.toggle('doc-fullscreen', !!document.fullscreenElement);
   });
-  // Tap on the mini player opens the full-screen player (phones).
+  // Tap on the mini player opens the full-screen player (phones); with nothing playing, the devices.
   $('.mini').addEventListener('click', (e) => {
     if (e.target.closest('[data-c], a')) return;
-    openFull();
+    if (!S.state.item) openDevices(e.currentTarget.querySelector('[data-c="devices"]'));
+    else openFull();
   });
   document.querySelectorAll('.seek').forEach((r) => {
     r.addEventListener('input', () => {
@@ -693,7 +697,7 @@ function devicesHtml() {
     ${outputsHtml()}
     ${others.length ? '<h4>Select a device</h4>' + others.map((sp) => `
       <button class="dev" data-speaker="${esc(sp.id)}">${icon('speaker')}<div><b>${esc(sp.name)}</b><small>Speaker</small></div></button>`).join('')
-    : '<p class="dev-note">Run Orchard on another computer on this network and it will show up here as a speaker.</p>'}
+    : '<p class="dev-note">Orchard computers (and the Orchard Android app) signed in to the same Apple Music account show up here: on the same Wi-Fi, or with Tailscale on both (needed on most campus and work networks). A newly found one takes about a minute to appear.</p>'}
     ${remotes.length ? `<h4>Remotes connected</h4>${remotes.map((d) => `
       <div class="dev remote">${icon(kindIcon(d.kind))}<div><b>${esc(d.name)}</b>${d.kind === 'app' ? '<small>App window</small>' : ''}</div></div>`).join('')}` : ''}
     ${pairingHtml()}

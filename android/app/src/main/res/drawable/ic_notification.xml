@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Status-bar icon: the orange slice in plain white (Android tints it). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="64" android:viewportHeight="64">
+    <path android:pathData="M16,34a16,16 0,1 0,32 0a16,16 0,1 0,-32 0"
+        android:strokeColor="#FFFFFFFF" android:strokeWidth="5" />
+    <path android:pathData="M32,18V50M18.2,26L45.8,42M18.2,42L45.8,26"
+        android:strokeColor="#FFFFFFFF" android:strokeWidth="3.4" android:strokeLineCap="round" />
+    <path android:pathData="M32,9c3,-4 9,-5 12,-3c-2,3 -7,5 -12,3z" android:fillColor="#FFFFFFFF" />
+</vector>

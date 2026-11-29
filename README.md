@@ -152,6 +152,25 @@ up to 1 GB by default; set `ORCHARD_CACHE_MB` to change the limit. The least rec
 Double-click a track to play
 it · right-click a track/album/playlist for more.
 
+## Android app
+
+`android/` is Orchard as an Android app: it **plays music on the phone itself** (Apple's web player runs inside
+the app; Android's WebView has the same Widevine DRM as Chrome), and it's a full member of your Orchard setup. It
+finds your Orchard computers and links with them by itself (it proves it's signed in to the same Apple Music
+account, like two computers do), so the phone can control a computer, a computer can control the phone, and
+playback moves between them. It plays in the background with lock-screen, notification and headset controls, and
+updates itself from GitHub releases.
+
+```bash
+android/build.sh             # → build/orchard.apk
+```
+
+Building needs the Android SDK and a plain JDK 17 (GraalVM can't build Android apps). The first build creates
+a signing key in `~/.android/`; keep it, since updates only install over the app (keeping your sign-in) when
+signed with the same key. Install the APK on the phone, open it, and sign in to Apple Music once.
+It hasn't been tested on a phone yet. Setup, how it works, and troubleshooting are in
+[docs/8-android.md](docs/8-android.md).
+
 ## Security notes
 
 - Only devices that belong to the Apple Music account signed in on the computer can use it:
@@ -198,8 +217,9 @@ No third-party Java dependencies: just the JDK, which keeps `native-image` simpl
 
 ## Known limitations
 
-- Audio plays on computers running Orchard. Phones are remotes; they can't be speakers themselves, because
-  Apple's DRM can't be proxied to another browser.
+- With the browser remote, audio plays on the computer: a phone browser can't become a speaker, because Apple's
+  DRM can't be proxied to another browser. To play on an Android phone itself (and use it as a speaker for your
+  computers), use the [Android app](#android-app), which runs Apple's player on the phone.
 - When not signed in, MusicKit only plays previews, and only for some queue types.
 - Removing individual queue items depends on the MusicKit version on music.apple.com.
 - Built and smoke-tested on Linux with a headless Chrome (catalog, search, queue, commands, previews, speaker

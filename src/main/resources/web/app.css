@@ -849,7 +849,9 @@ body.shuffle-on .fp-controls [data-c="shuffle"], body.repeat-on .fp-controls [da
     position: relative; display: flex; align-items: center; gap: 10px;
     background: color-mix(in srgb, var(--hero) 45%, #222127); border-radius: 8px; padding: 8px; overflow: hidden;
   }
-  body:not(.has-item) .mini { display: none; }
+  /* Nothing playing: a slim bar that keeps the Devices button reachable. */
+  body:not(.has-item) .mini .mini-toggle, body:not(.has-item) .mini .mini-progress { display: none; }
+  body:not(.has-item) .mini { padding: 6px 8px; }
   .mini .np-art { width: 40px; height: 40px; }
   .mini-text { flex: 1; min-width: 0; }
   .mini-text .np-title { font-size: 13.5px; }

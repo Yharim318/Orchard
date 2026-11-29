@@ -227,7 +227,13 @@ final class WebServer {
             case "GET /api/state" -> sendJson(ex, 200, app.state());
             case "GET /api/speakers" -> sendJson(ex, 200, app.speakers());
             case "GET /api/events" -> events(ex, q, isLocal(ex));
-            case "POST /api/cmd" -> sendJson(ex, 200, app.engine().command(body(ex)));
+            case "POST /api/cmd" -> {
+                Map<String, Object> cmd = body(ex);
+                Map<String, Object> result = app.engine().command(cmd);
+                // "load" is what another speaker's /api/transfer sends: the window follows the music here.
+                if ("load".equals(Json.str(cmd, "type"))) app.engine().hostLink().playbackArrived();
+                sendJson(ex, 200, result);
+            }
             case "GET /api/queue" -> sendJson(ex, 200, app.engine().queueItems(
                     intQuery(q, "start", 0), intQuery(q, "count", 200)));
             case "GET /api/am" -> appleGet(ex, q.get("path"));

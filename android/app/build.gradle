@@ -1,0 +1,113 @@
+import javax.inject.Inject
+
+plugins {
+    id 'com.android.application'
+}
+
+// The Android app runs the same UI (web/), bridge script (engine/) and some Java (Json, ArtworkStore) as the
+// desktop app. They are copied from ../../src/main at build time, so the two can never drift apart. Access.java
+// must be the very same file: the phone and your computers check each other's keys with it.
+abstract class SharedFiles extends DefaultTask {
+    @InputDirectory @PathSensitive(PathSensitivity.RELATIVE)
+    abstract DirectoryProperty getBase()
+
+    @Input
+    abstract ListProperty<String> getIncludes()
+
+    @OutputDirectory
+    abstract DirectoryProperty getOutputDir()
+
+    @Inject
+    abstract FileSystemOperations getFs()
+
+    @TaskAction
+    void copy() {
+        def patterns = includes.get() // (inside the closures below, "includes" would mean the copy spec's own)
+        def source = base.get().asFile
+        def target = outputDir.get().asFile
+        fs.sync {
+            from(source) { include(patterns) }
+            into(target)
+        }
+    }
+}
+
+def desktop = file('../../src/main')
+def sharedJava = tasks.register('sharedJava', SharedFiles) {
+    base = new File(desktop, 'java')
+    includes = ['orchard/Json.java', 'orchard/ArtworkStore.java', 'orchard/Access.java']
+    outputDir = layout.buildDirectory.dir('generated/shared/java')
+}
+def sharedAssets = tasks.register('sharedAssets', SharedFiles) {
+    base = new File(desktop, 'resources')
+    includes = ['web/**', 'engine/**']
+    outputDir = layout.buildDirectory.dir('generated/shared/assets')
+}
+
+// Same version as the desktop app (Orchard.VERSION); versionCode 0.1.2 -> 102, 1.2.3 -> 10203.
+def desktopVersion = (new File(desktop, 'java/orchard/Orchard.java').text =~ /static final String VERSION = "([^"]+)"/)[0][1]
+def versionParts = (desktopVersion.tokenize('.') + ['0', '0', '0']).take(3).collect { it.replaceAll(/\D.*/, '') as int }
+
+// Signing: an Android update only installs over the old app (keeping its data, including the Apple Music
+// sign-in) when both are signed with the same key. android/build.sh creates the key once, outside the repo.
+def signingFile = file(System.getenv('ORCHARD_ANDROID_SIGNING') ?: "${System.getProperty('user.home')}/.android/orchard-signing.properties")
+def signing = new Properties()
+if (signingFile.exists()) signingFile.withInputStream { signing.load(it) }
+
+android {
+    namespace 'orchard.app'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'orchard.app'
+        minSdk 26
+        targetSdk 35
+        versionCode versionParts[0] * 10000 + versionParts[1] * 100 + versionParts[2]
+        versionName desktopVersion
+        // True only in the release workflow's build (-PorchardRelease=true): that one updates itself from GitHub.
+        buildConfigField 'boolean', 'RELEASE_BUILD', (project.findProperty('orchardRelease') == 'true').toString()
+    }
+
+    signingConfigs {
+        if (signing.getProperty('storeFile')) {
+            orchard {
+                storeFile file(signing.getProperty('storeFile'))
+                storePassword signing.getProperty('storePassword')
+                keyAlias signing.getProperty('keyAlias')
+                keyPassword signing.getProperty('keyPassword')
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            if (signing.getProperty('storeFile')) signingConfig signingConfigs.orchard
+        }
+        release {
+            minifyEnabled false
+            if (signing.getProperty('storeFile')) signingConfig signingConfigs.orchard
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+}
+
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.sources.java.addGeneratedSourceDirectory(sharedJava, { it.outputDir })
+        variant.sources.assets.addGeneratedSourceDirectory(sharedAssets, { it.outputDir })
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core:1.13.1'
+    implementation 'androidx.webkit:webkit:1.12.1'
+    implementation 'androidx.media:media:1.7.0'
+}

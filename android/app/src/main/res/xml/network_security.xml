@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Plain HTTP is allowed: Orchard computers on your network speak HTTP on port 8787, like the phone remote does
+     (their API needs a key from the same Apple Music account). Apple's page and the Orchard UI are https-only
+     WebViews (mixed content is blocked there). -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

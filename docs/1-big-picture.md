@@ -100,7 +100,8 @@ Remotes don't have this problem, so they use plain HTTP and SSE.
 ### Why a separate "speaker" concept?
 Like Spotify Connect, several computers can each run Orchard. They find each other with UDP multicast on the LAN and unicast over Tailscale
 (`Discovery.java`), any UI can choose which one to control, and playback can be handed from one to another
-(`/api/transfer`). Phones can't be speakers (see the main README for why).
+(`/api/transfer`). Phone *browsers* can't be speakers (see the main README for why); the Android app can play
+on the phone itself, see [8-android.md](8-android.md).
 
 ### Why no libraries?
 Everything uses only the JDK (`com.sun.net.httpserver`, `java.net.http`, the JSON class we wrote). That keeps

@@ -495,8 +495,10 @@ function runAction(action) {
       return true;
     case 'log':
       if (!HOST_PROXY) return false;
+      // Say what happened: a log window that opened behind this one would otherwise look like nothing happened.
       toggleConsole()
-        .then((r) => { if (r === 'unavailable') toast('The log window is only available on Windows'); })
+        .then((r) => toast(r === 'shown' ? 'Log window opened' : r === 'hidden' ? 'Log window closed'
+          : 'The log window is only available on Windows'))
         .catch((err) => toast(err.message));
       return true;
     case 'settings': openSettings(); return true;

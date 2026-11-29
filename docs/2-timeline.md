@@ -364,6 +364,10 @@ Player-bar buttons work the same way (`player.js control` → `cmd({type:'next'}
        B (only if B is a known peer).
 5. If the connection to B dies, the remote's `EventSource` gives up after 4 errors, or HostLink sends
    `relay-lost`, and the UI falls back to this computer (`useSpeaker('')`).
+6. The other way round: when B's own app window (or the Android app's page) is controlling A, and someone hands
+   playback from A to B, B's `/api/cmd` receives the `load` and calls **`HostLink.playbackArrived`**. That pushes
+   `playing-here` to B's page, which switches to B itself (`useSpeaker('')`, toast "Now playing on B"). It's
+   skipped while B's page is the one moving the music (`selectSpeaker` switches when the transfer returns).
 
 ## Stage 12: Favorites, lyrics, queue
 

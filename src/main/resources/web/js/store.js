@@ -5,9 +5,12 @@ export const isHostApp = new URLSearchParams(location.search).has('host');
 
 // The Orchard app window runs at https://music.apple.com/orchard/ (so Apple's player inside it is same-site and
 // sign-in works). Orchard itself answers every request under /orchard; events are pushed in over DevTools.
+// The Android app works the same way (its page can't reach plain-HTTP addresses either): its requests go to Java
+// over a private channel and events are pushed in (android/…/ui-bridge.js sets __orchardAndroid), at the root path.
 // Phones and other browsers use the plain local address and Server-Sent Events.
-export const HOST_PROXY = location.hostname === 'music.apple.com';
-export const ROOT = HOST_PROXY ? '/orchard' : '';
+const APP_WINDOW = location.hostname === 'music.apple.com';
+export const HOST_PROXY = APP_WINDOW || !!window.__orchardAndroid;
+export const ROOT = APP_WINDOW ? '/orchard' : '';
 
 export const S = {
   info: null,          // the Orchard instance that served this page
@@ -548,6 +551,13 @@ const handlers = {
     toast('Lost the other speaker — switching back to this one');
     useSpeaker('');
   },
+  // Another speaker handed its playback to this device (HostLink.playbackArrived): show the music where it is.
+  // Not while our own selectSpeaker is moving it here; that switches when it's done.
+  'playing-here': () => {
+    if (!S.speakerBase || switching) return;
+    toast(`Now playing on ${S.info?.name || 'this device'}`);
+    useSpeaker('');
+  },
 };
 
 /** Opens/closes the log window of the Orchard computer (app window only). Resolves to 'shown' / 'hidden' / 'unavailable'. */
@@ -606,15 +616,20 @@ function useSpeaker(base) {
   connect();
 }
 
+let switching = false; // selectSpeaker is handing playback over
+
 /** Switches which speaker we control; hands over playback like Spotify Connect when something is playing. */
 export async function selectSpeaker(sp) {
   if (!sp || sp.base === S.speakerBase) return;
   // sp.url is the address the *current* speaker knows the target by, so it can hand over directly.
   if (S.state.isPlaying && sp.url) {
+    switching = true;
     try {
       await post('/api/transfer', { to: sp.url });
     } catch (e) {
       toast(`Couldn't move playback: ${e.message}`);
+    } finally {
+      switching = false;
     }
   }
   useSpeaker(sp.base);

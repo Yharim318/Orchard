@@ -12,6 +12,7 @@ confidently. Read them in order the first time; afterwards use them as a referen
 | 5 | [Protocols and data shapes](5-protocols.md) | Reference tables: HTTP API, live events, the app-window channel, player commands, the state object, DevTools calls, discovery packets, stored settings, files on disk. |
 | 6 | [Build and configuration](6-build-and-config.md) | `build.sh`, `build.cmd`, the GraalVM native-image config, and the other files at the project root. |
 | 7 | [Editing guide](7-editing-guide.md) | Recipes for common changes (new page, new player command, new API route, new setting), debugging techniques, and pitfalls. |
+| 8 | [The Android app](8-android.md) | Orchard on a phone: plays music itself, controls and is controlled by your computers (linked through the same Apple account), sound handling, building, signing, updates, troubleshooting. |
 
 ## The project at a glance
 
@@ -20,6 +21,7 @@ Orchard/
 ├── build.sh / build.cmd           build the JAR and the native executable (macOS/Linux / Windows)
 ├── local.env.example               template for local.env, the git-ignored machine-specific paths
 ├── README.md                       user-facing readme
+├── android/                        the Android app (plays on the phone; reuses web/ and engine.js), see 8-android.md
 ├── docs/                           ← you are here
 └── src/main/
     ├── java/orchard/                 the Java program (server, browser control, discovery)

@@ -92,6 +92,10 @@ final class Engine {
         state.put("message", "Starting Apple Music…");
     }
 
+    HostLink hostLink() {
+        return hostLink;
+    }
+
     void onAppClosed(Runnable r) {
         onAppClosed = r;
     }
@@ -531,7 +535,9 @@ final class Engine {
             }
             case "bye" -> mergeState(Json.obj("ready", false, "message", "Reloading Apple Music…"));
             case "ui" -> { // a shortcut pressed while Apple's page had focus
-                if ("console".equals(Json.str(msg, "action"))) ConsoleWindow.toggle(); // Ctrl+Shift+T
+                if ("console".equals(Json.str(msg, "action"))) { // Ctrl+Shift+T
+                    Log.info("Log window " + ConsoleWindow.toggle() + " (shortcut in Apple's page)");
+                }
                 else showEngine(null); // Ctrl+Shift+A
             }
             case "boot" -> Log.debug("Engine script running on " + Json.str(msg, "url"));

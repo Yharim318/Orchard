@@ -284,7 +284,7 @@ final class Access {
     private void load() {
         try {
             if (!Files.exists(file)) return;
-            Map<String, Object> m = Json.parseObject(Files.readString(file));
+            Map<String, Object> m = Json.parseObject(new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
             for (Object o : Json.list(m.get("keys"))) {
                 byte[] k = Base64.getDecoder().decode(String.valueOf(o));
                 if (k.length == 32) keys.add(k);
@@ -310,7 +310,7 @@ final class Access {
         String json = Json.write(Json.obj("keys", k, "linked", new LinkedHashMap<>(linked)));
         try {
             Path tmp = file.resolveSibling("access.json.tmp");
-            Files.writeString(tmp, json);
+            Files.write(tmp, json.getBytes(StandardCharsets.UTF_8)); // (not writeString: this file is shared with the Android app)
             Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } catch (IOException e) {
             Log.warn("Could not save " + file + ": " + e.getMessage());

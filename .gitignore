@@ -3,3 +3,7 @@ build/
 
 # Machine-specific paths (template: local.env.example)
 local.env
+
+# Android (android/): Gradle's caches and this machine's SDK path. Outputs land in build/ folders (ignored above).
+android/.gradle/
+android/local.properties
