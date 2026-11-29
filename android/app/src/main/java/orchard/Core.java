@@ -143,7 +143,12 @@ final class Core {
         Discovery d = new Discovery(id, name, port, new java.io.File(context.getFilesDir(), "known-speakers.txt"),
                 () -> hub.broadcast("speakers", speakers()));
         d.setProven(trust::trusted);
-        trust.onChange(d::refresh); // (discovery then tells every UI about the speakers)
+        // A computer proven (or no longer) changes the speaker list even when its address stays the same, which is
+        // the usual case: always send the list again, not only when discovery picks another address.
+        trust.onChange(() -> {
+            d.refresh();
+            hub.broadcast("speakers", speakers());
+        });
         discovery = d;
         d.start();
         link.start(() -> {

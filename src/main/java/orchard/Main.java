@@ -56,7 +56,12 @@ public final class Main {
         PeerTrust trust = new PeerTrust(id, access, peerTransport(), Thread::startVirtualThread);
         app.setAccess(access, link, trust);
         discovery.setProven(trust::trusted);
-        trust.onChange(discovery::refresh); // (discovery then tells every device about the speakers)
+        // A computer proven (or no longer) changes the speaker list even when its address stays the same, which is
+        // the usual case: always send the list again, not only when discovery picks another address.
+        trust.onChange(() -> {
+            discovery.refresh();
+            hub.broadcast("speakers", app.speakers());
+        });
         access.onChange(() -> {
             hub.broadcast("speakers", app.speakers());
             Object pending = access.pending();
